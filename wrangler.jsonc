@@ -1,0 +1,19 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "napolizza",
+	"main": "worker/index.js",
+	"compatibility_date": "2026-12-16",
+	"assets": {
+		"directory": "public",
+		"binding": "ASSETS",
+		"run_worker_first": true,
+		"not_found_handling": "single-page-application"
+	},
+	"d1_databases": [
+		{ "binding": "DB", "database_name": "napolizza-db", "database_id": "390e0354-a1d2-4fbb-b056-982e15d8a93a" }
+	],
+	"observability": { "enabled": true },
+	"r2_buckets": [
+		{ "binding": "FILES", "bucket_name": "napolizza-anyagok" }
+	]
+}

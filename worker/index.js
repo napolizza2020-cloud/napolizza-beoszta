@@ -1,0 +1,1582 @@
+// Napolizza beosztás – a Cloudflare Worker (backend) teljes kódja.
+// A 2026-12-19-én élesben futó változat (d8aafc30) kódja, a hono könyvtárat npm-ből húzza be.
+import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import { bodyLimit } from "hono/body-limit";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+
+/** Az R2 darabonként legalább 5 MiB-ot kér, az utolsó kivételével. */
+var PART_SIZE = 5242880;
+/** Amit minden böngésző és telefon meg tud jeleníteni. */
+var FILE_TYPES = {
+	pdf: "application/pdf",
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	png: "image/png",
+	webp: "image/webp",
+	gif: "image/gif",
+	mp4: "video/mp4",
+	m4v: "video/mp4",
+	mov: "video/quicktime",
+	webm: "video/webm"
+};
+// src/lib/validate.ts
+var MAX_RATE = 1e6;
+function fail(message, status = 400) {
+	throw new HTTPException(status, { message });
+}
+function text(body, key) {
+	const value = body[key];
+	return typeof value === "string" ? value : "";
+}
+function parseNewPassword(value, username) {
+	if (value.length < 8) fail(`A jelszó legalább 8 karakter legyen.`);
+	if (value.length > 128) fail(`A jelszó legfeljebb 128 karakter lehet.`);
+	if (value.toLowerCase().includes(username.toLowerCase())) fail("A jelszó ne tartalmazza a felhasználónevet.");
+	return value;
+}
+function rate(body, key, label) {
+	const value = body[key];
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_RATE) fail(`${label}: adj meg egy egész forintösszeget 1 és 1 000 000 között.`);
+	return value;
+}
+function parseEmployee(body) {
+	const name = text(body, "name").trim().replaceAll(/\s+/g, " ");
+	if (name.length < 2 || name.length > 80) fail("A név 2 és 80 karakter közötti legyen.");
+	const username = text(body, "username").trim().toLowerCase();
+	if (!/^[a-z0-9._-]{3,30}$/.test(username)) fail("A felhasználónév 3–30 karakter: ékezet nélküli betű, szám, pont, kötőjel vagy aláhúzás.");
+	const isPizzaiolo = body["isPizzaiolo"] === true;
+	const isPultos = body["isPultos"] === true;
+	if (!isPizzaiolo && !isPultos) fail("Válassz legalább egy munkakört.");
+	const base = {
+		name,
+		username,
+		isPizzaiolo,
+		isPultos
+	};
+	if (body["payType"] === "daily") return {
+		...base,
+		payType: "daily",
+		longDayRate: rate(body, "longDayRate", "Hosszú nap díja"),
+		shortDayRate: rate(body, "shortDayRate", "Rövid nap díja"),
+		hourlyRate: null
+	};
+	if (body["payType"] === "hourly") return {
+		...base,
+		payType: "hourly",
+		longDayRate: null,
+		shortDayRate: null,
+		hourlyRate: rate(body, "hourlyRate", "Óradíj")
+	};
+	return fail("Válaszd ki a bérezés típusát.");
+}
+// src/app-env.ts
+async function readBody(c) {
+	const body = await c.req.json().catch(() => null);
+	if (typeof body !== "object" || body === null || Array.isArray(body)) return fail("Hibás kérés.");
+	return Object.fromEntries(Object.entries(body));
+}
+// shared/dates.ts
+var DAY_MS$1 = 864e5;
+var budapest = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Budapest" });
+function today(now = /* @__PURE__ */ new Date()) {
+	return budapest.format(now);
+}
+function isMonth(value) {
+	return /^20\d\d-(0[1-9]|1[0-2])$/.test(value);
+}
+function isDay(value) {
+	return /^20\d\d-\d\d-\d\d$/.test(value) && isMonth(value.slice(0, 7)) && Number(value.slice(8)) >= 1 && Number(value.slice(8)) <= daysIn(value.slice(0, 7)).length;
+}
+function daysIn(month) {
+	const [year = 0, number = 1] = month.split("-").map(Number);
+	const length = new Date(Date.UTC(year, number, 0)).getUTCDate();
+	return Array.from({ length }, (_, index) => `${month}-${String(index + 1).padStart(2, "0")}`);
+}
+/** 0 = hétfő, 6 = vasárnap. */
+function weekday(day) {
+	return ((/* @__PURE__ */ new Date(`${day}T00:00:00Z`)).getUTCDay() + 6) % 7;
+}
+/** Határidő híján a hónap előtti utolsó nap. */
+function defaultDeadline(month) {
+	return (/* @__PURE__ */ new Date(Date.parse(`${month}-01T00:00:00Z`) - DAY_MS$1)).toISOString().slice(0, 10);
+}
+/** A teendőknél a nap hajnali 4-kor vált, hogy az éjfél utáni zárás még az előző naphoz számítson. */
+function workDay(now = /* @__PURE__ */ new Date()) {
+	return today(/* @__PURE__ */ new Date(now.getTime() - DAY_MS$1 / 6));
+}
+/** Annak a hétnek a csütörtökje, amelyikbe a nap esik (hétfőtől vasárnapig). */
+function thursdayOf(day) {
+	return addDays(day, 3 - weekday(day));
+}
+function addDays(day, count) {
+	return new Date(Date.parse(`${day}T00:00:00Z`) + count * DAY_MS$1).toISOString().slice(0, 10);
+}
+// src/lib/month-rates.ts
+/** Jóváhagyáskor rögzíti a hónap díjait azoknak, akiknél még nincs. A tulajdonosnak nincs díja. */
+function saveMonthRates(db, month) {
+	return db.prepare(`INSERT OR IGNORE INTO month_rates
+			 SELECT id, ?1, pay_type, long_day_rate, short_day_rate, hourly_rate,
+				(SELECT hours FROM staffing WHERE kind = 'long'),
+				(SELECT hours FROM staffing WHERE kind = 'short')
+			 FROM users WHERE role = 'employee' AND id IN (SELECT user_id FROM assignments WHERE day BETWEEN ?1 || '-01' AND ?1 || '-31')`).bind(month);
+}
+/** Az új díj a folyó hónaptól érvényes, a korábbi hónapok változatlanok maradnak. */
+function updateMonthRates(db, userId) {
+	return db.prepare(`UPDATE month_rates SET (pay_type, long_day_rate, short_day_rate, hourly_rate) =
+				(SELECT pay_type, long_day_rate, short_day_rate, hourly_rate FROM users WHERE id = ?1)
+			 WHERE user_id = ?1 AND month >= ?2`).bind(userId, today().slice(0, 7));
+}
+// src/lib/password.ts
+var N = 2 ** 15;
+var R = 8;
+var P = 3;
+var KEY_LENGTH = 32;
+function derive(password, salt, n, r, p) {
+	const { promise, resolve, reject } = Promise.withResolvers();
+	scrypt(password.normalize("NFKC"), salt, KEY_LENGTH, {
+		N: n,
+		r,
+		p,
+		maxmem: 67108864
+	}, (error, key) => error ? reject(error) : resolve(key));
+	return promise;
+}
+async function hashPassword(password) {
+	const salt = randomBytes(16);
+	const key = await derive(password, salt, N, R, P);
+	return [
+		"scrypt",
+		N,
+		R,
+		P,
+		salt.toString("base64"),
+		key.toString("base64")
+	].join("$");
+}
+async function verifyPassword(password, stored) {
+	const [scheme, n, r, p, salt, hash] = stored.split("$");
+	if (scheme !== "scrypt" || !salt || !hash) return false;
+	const expected = Buffer.from(hash, "base64");
+	const actual = await derive(password, Buffer.from(salt, "base64"), Number(n), Number(r), Number(p));
+	return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+/** Ismeretlen felhasználónévnél is ugyanannyi munkát végzünk, hogy az időzítés ne árulja el. */
+async function burnPasswordCheck(password) {
+	await derive(password, randomBytes(16), N, R, P);
+}
+// src/lib/users.ts
+function toProfile(row) {
+	return {
+		id: row.id,
+		name: row.name,
+		username: row.username,
+		role: row.role,
+		mustChangePassword: row.must_change_password === 1,
+		isPizzaiolo: row.is_pizzaiolo === 1,
+		isPultos: row.is_pultos === 1,
+		payType: row.pay_type,
+		longDayRate: row.long_day_rate,
+		shortDayRate: row.short_day_rate,
+		hourlyRate: row.hourly_rate,
+		archived: row.archived_at !== null
+	};
+}
+// src/employees.ts
+async function findEmployee(db, id) {
+	return await db.prepare("SELECT * FROM users WHERE id = ? AND role = 'employee'").bind(id).first() ?? fail("Nincs ilyen alkalmazott.", 404);
+}
+async function usernameGuard(work) {
+	try {
+		return await work;
+	} catch (error) {
+		if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) fail("Ez a felhasználónév már foglalt.", 409);
+		throw error;
+	}
+}
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var employees = new Hono().get("/", async (c) => {
+	const { results } = await c.env.DB.prepare("SELECT * FROM users WHERE role = 'employee'").all();
+	const collator = new Intl.Collator("hu");
+	return c.json(results.map(toProfile).toSorted((a, b) => collator.compare(a.name, b.name)));
+}).post("/", async (c) => {
+	const body = await readBody(c);
+	const input = parseEmployee(body);
+	const password = parseNewPassword(text(body, "password"), input.username);
+	const id = crypto.randomUUID();
+	await usernameGuard(c.env.DB.prepare(`INSERT INTO users (id, name, username, role, password_hash, must_change_password,
+					is_pizzaiolo, is_pultos, pay_type, long_day_rate, short_day_rate, hourly_rate, created_at)
+				 VALUES (?, ?, ?, 'employee', ?, 1, ?, ?, ?, ?, ?, ?, ?)`).bind(id, input.name, input.username, await hashPassword(password), Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, Date.now()).run());
+	return c.json(toProfile(await findEmployee(c.env.DB, id)), 201);
+}).put("/:id", async (c) => {
+	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
+	const input = parseEmployee(await readBody(c));
+	await usernameGuard(c.env.DB.batch([c.env.DB.prepare(`UPDATE users SET name = ?, username = ?, is_pizzaiolo = ?, is_pultos = ?, pay_type = ?,
+					long_day_rate = ?, short_day_rate = ?, hourly_rate = ? WHERE id = ?`).bind(input.name, input.username, Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, id), updateMonthRates(c.env.DB, id)]));
+	return c.json(toProfile(await findEmployee(c.env.DB, id)));
+}).post("/:id/password", async (c) => {
+	const user = await findEmployee(c.env.DB, c.req.param("id"));
+	const hash = await hashPassword(parseNewPassword(text(await readBody(c), "password"), user.username));
+	await c.env.DB.batch([
+		c.env.DB.prepare("UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?").bind(hash, user.id),
+		c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id),
+		c.env.DB.prepare("DELETE FROM attempts WHERE key = ?").bind(`user:${user.username}`)
+	]);
+	return c.json({ ok: true });
+}).post("/:id/archive", async (c) => {
+	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
+	await c.env.DB.batch([
+		c.env.DB.prepare("UPDATE users SET archived_at = ? WHERE id = ? AND archived_at IS NULL").bind(Date.now(), id),
+		c.env.DB.prepare("DELETE FROM assignments WHERE user_id = ? AND day >= ?").bind(id, today()),
+		c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id)
+	]);
+	return c.json(toProfile(await findEmployee(c.env.DB, id)));
+}).post("/:id/restore", async (c) => {
+	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
+	await c.env.DB.prepare("UPDATE users SET archived_at = NULL WHERE id = ?").bind(id).run();
+	return c.json(toProfile(await findEmployee(c.env.DB, id)));
+});
+// src/lib/opening.ts
+async function readOpening(db) {
+	return (await db.prepare("SELECT * FROM opening_days ORDER BY from_day").all()).results;
+}
+function isOpen(rows, day) {
+	return rows.findLast((candidate) => candidate.from_day <= day)?.days[weekday(day)] !== "0";
+}
+// src/availability.ts
+function parseMonth$2(value) {
+	return isMonth(value) ? value : fail("Nincs ilyen hónap.", 404);
+}
+function parseChanges(value, month) {
+	if (typeof value !== "object" || value === null) return fail("Hibás kérés.");
+	const valid = new Set(daysIn(month));
+	const changes = {};
+	const entries = Object.entries(value);
+	for (const [day, status] of entries) {
+		if (!valid.has(day) || status !== "yes" && status !== "no" && status !== null && !(status === "afternoon" && weekday(day) === 4)) return fail("Hibás nap vagy jelölés.");
+		changes[day] = status;
+	}
+	return changes;
+}
+async function closedDays(db, month) {
+	const opening = await readOpening(db);
+	return daysIn(month).filter((day) => !isOpen(opening, day));
+}
+async function customDeadline(db, month) {
+	return db.prepare("SELECT last_day FROM availability_deadlines WHERE month = ?").bind(month).first("last_day");
+}
+async function save(db, userId, changes) {
+	const statements = Object.entries(changes).map(([day, status]) => status ? db.prepare(`INSERT INTO availability (user_id, day, status) VALUES (?, ?, ?)
+						 ON CONFLICT (user_id, day) DO UPDATE SET status = excluded.status`).bind(userId, day, status) : db.prepare("DELETE FROM availability WHERE user_id = ? AND day = ?").bind(userId, day));
+	if (statements.length > 0) await db.batch(statements);
+}
+/** A bejelentkezett alkalmazott saját jelölései. Más azonosítóját el sem fogadja. */
+var myAvailability = new Hono().use(async (c, next) => {
+	if (c.get("user").role !== "employee") fail("Ez az oldal az alkalmazottaké.", 403);
+	await next();
+}).get("/:month", async (c) => {
+	const month = parseMonth$2(c.req.param("month"));
+	const { results } = await c.env.DB.prepare("SELECT day, status FROM availability WHERE user_id = ? AND day BETWEEN ? AND ?").bind(c.get("user").id, `${month}-01`, `${month}-31`).all();
+	const lastDay = await customDeadline(c.env.DB, month) ?? defaultDeadline(month);
+	return c.json({
+		lastDay,
+		editable: today() <= lastDay,
+		closed: await closedDays(c.env.DB, month),
+		days: Object.fromEntries(results.map((row) => [row.day, row.status]))
+	});
+}).put("/:month", async (c) => {
+	const month = parseMonth$2(c.req.param("month"));
+	const changes = parseChanges((await readBody(c))["days"], month);
+	const lastDay = await customDeadline(c.env.DB, month) ?? defaultDeadline(month);
+	if (today() > lastDay) fail("A határidő lejárt. Változás esetén szólj a tulajdonosnak.", 403);
+	if ((await closedDays(c.env.DB, month)).some((day) => changes[day])) fail("Zárva tartó napot nem lehet megjelölni. Frissítettem a naptárt.");
+	await save(c.env.DB, c.get("user").id, changes);
+	return c.json({ ok: true });
+});
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var teamAvailability = new Hono().get("/:month", async (c) => {
+	const month = parseMonth$2(c.req.param("month"));
+	const { results: users } = await c.env.DB.prepare("SELECT * FROM users WHERE role = 'employee' AND archived_at IS NULL").all();
+	const { results: rows } = await c.env.DB.prepare("SELECT user_id, day, status FROM availability WHERE day BETWEEN ? AND ?").bind(`${month}-01`, `${month}-31`).all();
+	const byUser = /* @__PURE__ */ new Map();
+	for (const row of rows) {
+		const days = byUser.get(row.user_id) ?? {};
+		days[row.day] = row.status;
+		byUser.set(row.user_id, days);
+	}
+	const custom = await customDeadline(c.env.DB, month);
+	const collator = new Intl.Collator("hu");
+	return c.json({
+		lastDay: custom ?? defaultDeadline(month),
+		customDeadline: custom !== null,
+		closed: await closedDays(c.env.DB, month),
+		people: users.map((user) => ({
+			id: user.id,
+			name: user.name,
+			isPizzaiolo: user.is_pizzaiolo === 1,
+			isPultos: user.is_pultos === 1,
+			days: byUser.get(user.id) ?? {}
+		})).toSorted((a, b) => collator.compare(a.name, b.name))
+	});
+}).put("/:month/deadline", async (c) => {
+	const month = parseMonth$2(c.req.param("month"));
+	const { lastDay } = await readBody(c);
+	if (lastDay === null) {
+		await c.env.DB.prepare("DELETE FROM availability_deadlines WHERE month = ?").bind(month).run();
+		return c.json({ ok: true });
+	}
+	if (typeof lastDay !== "string" || !isDay(lastDay) || lastDay > `${month}-31`) return fail("A határidő legkésőbb a hónap utolsó napja lehet.");
+	await c.env.DB.prepare(`INSERT INTO availability_deadlines (month, last_day) VALUES (?, ?)
+			 ON CONFLICT (month) DO UPDATE SET last_day = excluded.last_day`).bind(month, lastDay).run();
+	return c.json({ ok: true });
+}).put("/:month/:id", async (c) => {
+	const month = parseMonth$2(c.req.param("month"));
+	const user = await findEmployee(c.env.DB, c.req.param("id"));
+	if (user.archived_at !== null) fail("Archivált alkalmazott jelölései nem módosíthatók.");
+	await save(c.env.DB, user.id, parseChanges((await readBody(c))["days"], month));
+	return c.json({ ok: true });
+});
+// src/checklists.ts
+var MAX_LISTS = 20;
+var MAX_ITEMS$1 = 40;
+var MAX_TEXT = 120;
+/** A két nap között (mindkettőt beleértve) valamikor érvényes tételek és a pipáik. */
+async function readDays(db, first, last) {
+	const [opening, worked, items, ticks] = await Promise.all([
+		readOpening(db),
+		db.prepare("SELECT DISTINCT day FROM approved_assignments WHERE day BETWEEN ? AND ?").bind(first, last).all(),
+		db.prepare(`SELECT i.*, l.name AS list_name FROM checklist_items i
+				 JOIN checklists l ON l.id = i.list_id
+				 WHERE i.from_day <= ?2 AND (i.until_day IS NULL OR i.until_day > ?1)
+				 ORDER BY l.position, l.id, i.position, i.id`).bind(first, last).all(),
+		db.prepare(`SELECT t.*, u.name AS user_name FROM checklist_ticks t
+				 JOIN users u ON u.id = t.user_id WHERE t.day BETWEEN ? AND ?`).bind(first, last).all()
+	]);
+	const tickOf = new Map(ticks.results.map((tick) => [`${tick.day} ${tick.item_id}`, tick]));
+	const extra = new Set([...worked.results, ...ticks.results].map((row) => row.day));
+	const isClosed = (day) => !isOpen(opening, day) && !extra.has(day);
+	const listsOn = (day) => {
+		if (isClosed(day)) return [];
+		const lists = /* @__PURE__ */ new Map();
+		for (const row of items.results) if (row.from_day <= day && (row.until_day === null || row.until_day > day)) {
+			const list = lists.get(row.list_id) ?? {
+				id: row.list_id,
+				name: row.list_name,
+				items: []
+			};
+			const tick = tickOf.get(`${day} ${row.id}`);
+			list.items.push(tick ? {
+				row,
+				tick
+			} : { row });
+			lists.set(row.list_id, list);
+		}
+		return [...lists.values()];
+	};
+	return {
+		isClosed,
+		listsOn
+	};
+}
+var todayLists = new Hono().use(async (c, next) => {
+	if (c.get("user").role !== "employee") fail("Ez az oldal az alkalmazottaké.", 403);
+	await next();
+}).get("/", async (c) => {
+	const day = workDay();
+	const { isClosed, listsOn } = await readDays(c.env.DB, day, day);
+	const userId = c.get("user").id;
+	return c.json({
+		day,
+		closed: isClosed(day),
+		lists: listsOn(day).map((list) => ({
+			id: list.id,
+			name: list.name,
+			items: list.items.map(({ row, tick }) => ({
+				id: row.id,
+				text: row.text,
+				done: tick !== void 0,
+				mineAt: tick?.user_id === userId ? tick.ticked_at : null
+			}))
+		}))
+	});
+}).put("/:item", async (c) => {
+	const body = await readBody(c);
+	const { done } = body;
+	const day = workDay();
+	if (typeof done !== "boolean") return fail("Hibás kérés.");
+	if (text(body, "day") !== day) return fail("Új nap kezdődött, ezért frissült a lista. Pipáld ki újra, amit elvégeztél.", 409);
+	const id = c.req.param("item");
+	if (!await c.env.DB.prepare(`SELECT 1 FROM checklist_items
+			 WHERE id = ?1 AND from_day <= ?2 AND (until_day IS NULL OR until_day > ?2)`).bind(id, day).first()) return fail("Ez a tétel már nincs a listán.", 404);
+	const userId = c.get("user").id;
+	await (done ? c.env.DB.prepare(`INSERT OR IGNORE INTO checklist_ticks (item_id, day, user_id, ticked_at)
+					 VALUES (?, ?, ?, ?)`).bind(id, day, userId, Date.now()).run() : c.env.DB.prepare("DELETE FROM checklist_ticks WHERE item_id = ? AND day = ? AND user_id = ?").bind(id, day, userId).run());
+	return c.json({ ok: true });
+});
+function parseList(body) {
+	const name = text(body, "name").trim().replaceAll(/\s+/g, " ");
+	if (!name || name.length > 40) fail("A lista neve 1 és 40 karakter közötti legyen.");
+	const { items: raw } = body;
+	if (!Array.isArray(raw)) return fail("Hibás kérés.");
+	const items = raw.map((item) => typeof item === "string" ? item.trim().replaceAll(/\s+/g, " ") : "").filter(Boolean);
+	if (items.length === 0) fail("Írj be legalább egy tételt.");
+	if (items.length > MAX_ITEMS$1) fail(`Egy listán legfeljebb ${MAX_ITEMS$1} tétel lehet.`);
+	const long = items.find((item) => item.length > MAX_TEXT);
+	if (long) fail(`Egy tétel legfeljebb ${MAX_TEXT} karakter lehet. Túl hosszú: „${long.slice(0, 30)}…”`);
+	const twice = items.find((item, index) => items.indexOf(item) !== index);
+	if (twice) fail(`Ez a tétel kétszer szerepel: „${twice}”`);
+	return {
+		name,
+		items
+	};
+}
+async function readLists(db) {
+	const [lists, items] = await Promise.all([db.prepare("SELECT id, name FROM checklists WHERE archived = 0 ORDER BY position, id").all(), db.prepare("SELECT list_id, text FROM checklist_items WHERE until_day IS NULL ORDER BY position, id").all()]);
+	return lists.results.map((list) => ({
+		...list,
+		items: items.results.flatMap((item) => item.list_id === list.id ? [item.text] : [])
+	}));
+}
+async function findList(db, id) {
+	return (await db.prepare("SELECT id FROM checklists WHERE id = ? AND archived = 0").bind(id).first())?.id ?? fail("Nincs ilyen lista.", 404);
+}
+/** Lezárja a lista tételeit; ami csak ma került fel, annak nincs múltja, az törölhető. */
+function closeItems(db, listId, keep = []) {
+	const day = workDay();
+	const kept = JSON.stringify(keep);
+	const rest = "list_id = ?1 AND until_day IS NULL AND id NOT IN (SELECT value FROM json_each(?2))";
+	return [db.prepare(`DELETE FROM checklist_items WHERE ${rest} AND from_day = ?3`).bind(listId, kept, day), db.prepare(`UPDATE checklist_items SET until_day = ?3 WHERE ${rest}`).bind(listId, kept, day)];
+}
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var checklists = new Hono().get("/", async (c) => c.json(await readLists(c.env.DB))).get("/days/:month", async (c) => {
+	const month = c.req.param("month");
+	if (!isMonth(month)) fail("Nincs ilyen hónap.", 404);
+	const current = workDay();
+	const days = daysIn(month).filter((day) => day <= current);
+	const { listsOn } = await readDays(c.env.DB, `${month}-01`, `${month}-31`);
+	const result = days.toReversed().flatMap((day) => {
+		const lists = listsOn(day).map((list) => ({
+			id: list.id,
+			name: list.name,
+			items: list.items.map(({ row, tick }) => ({
+				id: row.id,
+				text: row.text,
+				by: tick?.user_name ?? null,
+				at: tick?.ticked_at ?? null
+			}))
+		}));
+		return lists.length > 0 ? [{
+			day,
+			open: day === current,
+			lists
+		}] : [];
+	});
+	return c.json(result);
+}).post("/", async (c) => {
+	const { name, items } = parseList(await readBody(c));
+	if ((await readLists(c.env.DB)).length >= MAX_LISTS) fail(`Legfeljebb ${MAX_LISTS} lista lehet.`);
+	const id = crypto.randomUUID();
+	const day = workDay();
+	await c.env.DB.batch([c.env.DB.prepare(`INSERT INTO checklists (id, name, position)
+				 VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM checklists))`).bind(id, name), ...items.map((item, index) => c.env.DB.prepare("INSERT INTO checklist_items (id, list_id, text, position, from_day) VALUES (?, ?, ?, ?, ?)").bind(crypto.randomUUID(), id, item, index, day))]);
+	return c.json(await readLists(c.env.DB), 201);
+}).put("/:id", async (c) => {
+	const listId = await findList(c.env.DB, c.req.param("id"));
+	const { name, items } = parseList(await readBody(c));
+	const day = workDay();
+	const { results: known } = await c.env.DB.prepare(`SELECT id, text FROM checklist_items WHERE list_id = ? AND (until_day IS NULL OR until_day = ?)
+			 ORDER BY until_day IS NULL`).bind(listId, day).all();
+	const idOf = new Map(known.map((item) => [item.text, item.id]));
+	await c.env.DB.batch([
+		c.env.DB.prepare("UPDATE checklists SET name = ? WHERE id = ?").bind(name, listId),
+		...closeItems(c.env.DB, listId, items.flatMap((item) => idOf.get(item) ?? [])),
+		...items.map((item, index) => {
+			const id = idOf.get(item);
+			return id ? c.env.DB.prepare("UPDATE checklist_items SET position = ?, until_day = NULL WHERE id = ?").bind(index, id) : c.env.DB.prepare("INSERT INTO checklist_items (id, list_id, text, position, from_day) VALUES (?, ?, ?, ?, ?)").bind(crypto.randomUUID(), listId, item, index, day);
+		})
+	]);
+	return c.json(await readLists(c.env.DB));
+}).post("/:id/delete", async (c) => {
+	const listId = await findList(c.env.DB, c.req.param("id"));
+	await c.env.DB.batch([...closeItems(c.env.DB, listId), c.env.DB.prepare("UPDATE checklists SET archived = 1 WHERE id = ?").bind(listId)]);
+	return c.json(await readLists(c.env.DB));
+});
+// src/lib/limit.ts
+var WINDOW_MS = 9e5;
+/**
+* Egy próbálkozást ír fel, és megmondja, belefér-e a keretbe. A számlálás a jelszó
+* ellenőrzése előtt, egyetlen utasítással történik, így párhuzamos kérésekkel sem kerülhető meg.
+*/
+async function allowAttempt(db, key, max) {
+	const now = Date.now();
+	const row = await db.prepare(`INSERT INTO attempts (key, count, window_start) VALUES (?1, 1, ?2)
+			 ON CONFLICT (key) DO UPDATE SET
+				count = CASE WHEN window_start <= ?3 THEN 1 ELSE count + 1 END,
+				window_start = CASE WHEN window_start <= ?3 THEN ?2 ELSE window_start END
+			 RETURNING count`).bind(key, now, now - WINDOW_MS).first();
+	return row !== null && row.count <= max;
+}
+async function clearAttempts(db, key) {
+	await db.prepare("DELETE FROM attempts WHERE key = ? OR window_start <= ?").bind(key, Date.now() - WINDOW_MS).run();
+}
+// src/lib/session.ts
+var LIFETIME_SECONDS = 2592e3;
+function cookieFor(c) {
+	const secure = new URL(c.req.url).protocol === "https:";
+	return {
+		secure,
+		name: secure ? "__Host-napolizza" : "napolizza_dev"
+	};
+}
+async function digest(token) {
+	const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+	return Buffer.from(bytes).toString("hex");
+}
+async function startSession(c, db, userId) {
+	const token = Buffer.from(crypto.getRandomValues(/* @__PURE__ */ new Uint8Array(32))).toString("base64url");
+	const now = Date.now();
+	await db.batch([db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now), db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").bind(await digest(token), userId, now + LIFETIME_SECONDS * 1e3)]);
+	const { name, secure } = cookieFor(c);
+	setCookie(c, name, token, {
+		httpOnly: true,
+		maxAge: LIFETIME_SECONDS,
+		path: "/",
+		sameSite: "Lax",
+		secure
+	});
+}
+async function readSession(c, db) {
+	const token = getCookie(c, cookieFor(c).name);
+	if (!token) return null;
+	return db.prepare(`SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id
+			 WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND users.archived_at IS NULL`).bind(await digest(token), Date.now()).first();
+}
+async function endSession(c, db) {
+	const { name, secure } = cookieFor(c);
+	const token = getCookie(c, name);
+	if (token) await db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await digest(token)).run();
+	deleteCookie(c, name, {
+		path: "/",
+		secure
+	});
+}
+// src/materials.ts
+var DAY_MS = 864e5;
+async function readAll(db) {
+	const { results } = await db.prepare("SELECT * FROM materials").all();
+	const collator = new Intl.Collator("hu", { numeric: true });
+	return results.map((row) => ({
+		id: row.id,
+		title: row.title,
+		category: row.category,
+		url: row.url,
+		file: row.file_name === null ? null : {
+			name: row.file_name,
+			type: row.content_type ?? "",
+			size: row.size ?? 0
+		}
+	})).toSorted((a, b) => collator.compare(a.category, b.category) || collator.compare(a.title, b.title));
+}
+async function findMaterial(db, id) {
+	return await db.prepare("SELECT * FROM materials WHERE id = ?").bind(id).first() ?? fail("Ez az anyag már nincs meg.", 404);
+}
+/** "bytes=10-20", "bytes=10-" és "bytes=-5" alakok; a videók tekeréséhez kell. */
+function parseRange(header, size) {
+	const [, first = "", last = ""] = /^bytes=(\d*)-(\d*)$/.exec(header ?? "") ?? [];
+	if (!first && !last) return null;
+	const start = first ? Number(first) : Math.max(0, size - Number(last));
+	const end = first && last ? Math.min(Number(last), size - 1) : size - 1;
+	return {
+		start,
+		end,
+		valid: start <= end
+	};
+}
+/** Minden bejelentkezett felhasználó láthatja. */
+var materials = new Hono().get("/", async (c) => c.json(await readAll(c.env.DB))).get("/:id/file", async (c) => {
+	const row = await findMaterial(c.env.DB, c.req.param("id"));
+	if (row.file_name === null || row.size === null) return fail("Ehhez az anyaghoz nem tartozik fájl.", 404);
+	const range = parseRange(c.req.header("Range"), row.size);
+	if (range && !range.valid) return c.body(null, 416, { "Content-Range": `bytes */${row.size}` });
+	const object = await c.env.FILES.get(row.id, range ? { range: {
+		offset: range.start,
+		length: range.end - range.start + 1
+	} } : {});
+	if (!object) return fail("A fájl nem található.", 404);
+	const mode = c.req.query("letoltes") === void 0 ? "inline" : "attachment";
+	const headers = {
+		"Content-Type": row.content_type ?? "application/octet-stream",
+		"Content-Disposition": `${mode}; filename*=UTF-8''${encodeURIComponent(row.file_name).replaceAll("'", "%27")}`,
+		"Content-Length": String(range ? range.end - range.start + 1 : row.size),
+		"Accept-Ranges": "bytes",
+		"Content-Security-Policy": "default-src 'none'; img-src 'self'; media-src 'self'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	};
+	if (range) headers["Content-Range"] = `bytes ${range.start}-${range.end}/${row.size}`;
+	return c.body(object.body, range ? 206 : 200, headers);
+});
+function parseTexts(body) {
+	const read = (key, label, max) => {
+		const value = text(body, key).trim().replaceAll(/\s+/g, " ");
+		return value && value.length <= max ? value : fail(`${label} 1 és ${max} karakter közötti legyen.`);
+	};
+	return {
+		title: read("title", "A cím", 100),
+		category: read("category", "A kategória", 40)
+	};
+}
+function parseUrl(value) {
+	const trimmed = value.trim();
+	const url = URL.parse(/^[a-z][a-z\d+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`);
+	if (!url || url.protocol !== "https:" && url.protocol !== "http:" || !url.hostname.includes(".") || url.href.length > 1e3) return fail("Ez nem érvényes link. Másold be a teljes címet, például: https://youtu.be/…");
+	return url.href;
+}
+/** A közös írásmód szerint menti, hogy a "tészta" és a "Tészta" ne legyen két kategória. */
+async function sameCategory(db, category) {
+	const known = (await readAll(db)).map((item) => item.category);
+	const lower = category.toLocaleLowerCase("hu");
+	return known.find((name) => name.toLocaleLowerCase("hu") === lower) ?? category;
+}
+async function findUpload(db, id) {
+	return await db.prepare("SELECT * FROM material_uploads WHERE id = ?").bind(id).first() ?? fail("Ez a feltöltés megszakadt. Kezdd újra.", 404);
+}
+async function dropUpload(env, row) {
+	await env.FILES.resumeMultipartUpload(row.id, row.upload_id).abort().catch(() => void 0);
+	await env.DB.prepare("DELETE FROM material_uploads WHERE id = ?").bind(row.id).run();
+}
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var materialAdmin = new Hono().post("/uploads", async (c) => {
+	const body = await readBody(c);
+	const name = text(body, "name").trim().slice(-150);
+	const type = FILE_TYPES[name.split(".").at(-1)?.toLowerCase() ?? ""];
+	const { size } = body;
+	if (!type || !name.includes(".")) return fail("PDF, kép (JPG, PNG, WebP, GIF) vagy videó (MP4, MOV, WebM) tölthető fel.");
+	if (typeof size !== "number" || !Number.isInteger(size) || size < 1) return fail("Ez a fájl üres.");
+	if (size > 524288e3) return fail("A fájl legfeljebb 500 MB lehet. Hosszabb videót tölts fel YouTube-ra, és add meg a linkjét.");
+	const { results: old } = await c.env.DB.prepare("SELECT * FROM material_uploads WHERE created_at < ? LIMIT 5").bind(Date.now() - DAY_MS).all();
+	await Promise.all(old.map((row) => dropUpload(c.env, row)));
+	const id = crypto.randomUUID();
+	const upload = await c.env.FILES.createMultipartUpload(id, { httpMetadata: { contentType: type } });
+	await c.env.DB.prepare(`INSERT INTO material_uploads (id, upload_id, file_name, content_type, size, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?)`).bind(id, upload.uploadId, name, type, size, Date.now()).run();
+	return c.json({ id }, 201);
+}).put("/uploads/:id/parts/:part", async (c) => {
+	const row = await findUpload(c.env.DB, c.req.param("id"));
+	const part = Number(c.req.param("part"));
+	const count = Math.ceil(row.size / PART_SIZE);
+	if (!Number.isInteger(part) || part < 1 || part > count) return fail("Hibás feltöltés.");
+	const expected = part < count ? PART_SIZE : row.size - (count - 1) * PART_SIZE;
+	if (Number(c.req.header("Content-Length")) !== expected) return fail("Hibás feltöltés.");
+	const bytes = await c.req.arrayBuffer();
+	if (bytes.byteLength !== expected) return fail("Hibás feltöltés.");
+	const { etag } = await c.env.FILES.resumeMultipartUpload(row.id, row.upload_id).uploadPart(part, bytes);
+	return c.json({ etag });
+}).post("/uploads/:id/cancel", async (c) => {
+	await dropUpload(c.env, await findUpload(c.env.DB, c.req.param("id")));
+	return c.json({ ok: true });
+}).post("/", async (c) => {
+	const body = await readBody(c);
+	const { title, category: typed } = parseTexts(body);
+	const category = await sameCategory(c.env.DB, typed);
+	const uploadId = text(body, "upload");
+	if (!uploadId) {
+		await c.env.DB.prepare("INSERT INTO materials (id, title, category, url, created_at) VALUES (?, ?, ?, ?, ?)").bind(crypto.randomUUID(), title, category, parseUrl(text(body, "url")), Date.now()).run();
+		return c.json(await readAll(c.env.DB), 201);
+	}
+	const row = await findUpload(c.env.DB, uploadId);
+	const { etags } = body;
+	const parts = (Array.isArray(etags) ? etags : []).flatMap((etag, index) => typeof etag === "string" ? [{
+		partNumber: index + 1,
+		etag
+	}] : []);
+	if (parts.length !== Math.ceil(row.size / 5242880)) return fail("A feltöltés nem teljes. Próbáld újra.");
+	try {
+		await c.env.FILES.resumeMultipartUpload(row.id, row.upload_id).complete(parts);
+	} catch (error) {
+		console.error(JSON.stringify({
+			message: "Feltöltés lezárása",
+			error: String(error)
+		}));
+		return fail("A feltöltés nem teljes. Próbáld újra.");
+	}
+	await c.env.DB.batch([c.env.DB.prepare(`INSERT INTO materials (id, title, category, file_name, content_type, size, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(row.id, title, category, row.file_name, row.content_type, row.size, Date.now()), c.env.DB.prepare("DELETE FROM material_uploads WHERE id = ?").bind(row.id)]);
+	return c.json(await readAll(c.env.DB), 201);
+}).put("/:id", async (c) => {
+	const row = await findMaterial(c.env.DB, c.req.param("id"));
+	const body = await readBody(c);
+	const { title, category } = parseTexts(body);
+	await c.env.DB.prepare("UPDATE materials SET title = ?, category = ?, url = ? WHERE id = ?").bind(title, category.toLocaleLowerCase("hu") === row.category.toLocaleLowerCase("hu") ? category : await sameCategory(c.env.DB, category), row.url === null ? null : parseUrl(text(body, "url")), row.id).run();
+	return c.json(await readAll(c.env.DB));
+}).post("/:id/delete", async (c) => {
+	const row = await findMaterial(c.env.DB, c.req.param("id"));
+	await c.env.DB.prepare("DELETE FROM materials WHERE id = ?").bind(row.id).run();
+	if (row.file_name !== null) await c.env.FILES.delete(row.id);
+	return c.json(await readAll(c.env.DB));
+});
+// src/opening.ts
+/** Az útvonal csak az admin-ellenőrzés mögé köthető be (lásd index.ts). */
+var opening = new Hono().put("/", async (c) => {
+	const { from, days } = await readBody(c);
+	if (!Array.isArray(days) || days.length !== 7 || days.some((day) => typeof day !== "boolean")) return fail("Hibás kérés.");
+	if (!days.includes(true)) return fail("Legalább egy nap legyen nyitva.");
+	if (typeof from !== "string" || !isDay(from) || from < today()) return fail("A változás legkorábban a mai naptól lehet érvényes.");
+	const before = await readOpening(c.env.DB);
+	const next = {
+		from_day: from,
+		days: days.map((day) => day === true ? "1" : "0").join("")
+	};
+	const after = [...before.filter((row) => row.from_day < from), next];
+	const { results: custom } = await c.env.DB.prepare("SELECT day FROM schedule_days WHERE day >= ?").bind(from).all();
+	const closing = custom.map((row) => row.day).filter((day) => isOpen(before, day) && !isOpen(after, day));
+	await c.env.DB.batch([
+		c.env.DB.prepare("DELETE FROM opening_days WHERE from_day >= ?").bind(from),
+		c.env.DB.prepare("INSERT INTO opening_days (from_day, days) VALUES (?, ?)").bind(next.from_day, next.days),
+		c.env.DB.prepare(`UPDATE schedule_days SET need_pizzaiolo = NULL, need_pultos = NULL
+			 WHERE day IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(closing))
+	]);
+	return c.json({ ok: true });
+});
+// src/lib/pay.ts
+var NO_CHANGE = {
+	absent: false,
+	hours: null,
+	adjustment: 0,
+	note: ""
+};
+var DELUTANOS_HOURS = 4;
+/** Órabéreseknek a nyitvatartás szerinti óraszám (hétfőtől vasárnapig): sze-cs 13-21, p-szo 10-21, v 10-20. */
+var WEEKDAY_HOURS = [null, null, 8, 8, 11, 11, 10];
+function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false) {
+	const worked = kind !== null && !change.absent;
+	if (afternoon && kind !== null) {
+		const paidHours = worked ? change.hours ?? DELUTANOS_HOURS : 0;
+		const perHour = rates.payType === "daily" ? (rates.shortHours > 0 ? rates.shortDayRate / rates.shortHours : 0) : rates.hourlyRate;
+		return {
+			...change,
+			day,
+			kind,
+			afternoon: true,
+			paidHours,
+			amount: Math.round(paidHours * perHour) + change.adjustment
+		};
+	}
+	if (rates.payType === "daily") {
+		const rate = kind === "long" ? rates.longDayRate : rates.shortDayRate;
+		return {
+			...change,
+			day,
+			kind,
+			paidHours: null,
+			amount: (worked ? rate : 0) + change.adjustment
+		};
+	}
+	const usual = WEEKDAY_HOURS[weekday(day)] ?? (kind === "long" ? rates.longHours : rates.shortHours);
+	const paidHours = worked ? change.hours ?? usual : 0;
+	return {
+		...change,
+		day,
+		kind,
+		paidHours,
+		amount: Math.round(paidHours * rates.hourlyRate) + change.adjustment
+	};
+}
+function sum(values) {
+	return values.reduce((total, value) => total + value, 0);
+}
+/** Egy ember havi keresete a jóváhagyott napjaiból és a rögzített módosításokból. */
+function monthPay(rates, days, changes, today) {
+	const lines = [.../* @__PURE__ */ new Set([...days.keys(), ...changes.keys()])].toSorted().flatMap((day) => {
+		const work = days.get(day);
+		const line = payLine(day, work?.kind ?? null, rates, changes.get(day), work?.afternoon === true);
+		return line.kind !== null || line.adjustment !== 0 ? [line] : [];
+	});
+	const count = (kind) => lines.filter((line) => line.kind === kind && !line.absent && !line.afternoon).length;
+	const afternoonLines = lines.filter((line) => line.afternoon && !line.absent);
+	return {
+		rates,
+		lines,
+		longDays: count("long"),
+		shortDays: count("short"),
+		afternoonDays: afternoonLines.length,
+		afternoonPay: sum(afternoonLines.map((line) => line.amount - line.adjustment)),
+		hours: rates.payType === "hourly" ? sum(lines.map((line) => line.paidHours ?? 0)) : null,
+		adjustments: sum(lines.map((line) => line.adjustment)),
+		total: sum(lines.map((line) => line.amount)),
+		earned: sum(lines.map((line) => line.day <= today ? line.amount : 0))
+	};
+}
+/** Táblázatkezelőben a =, +, - vagy @ kezdetű szöveg képletként futna le. */
+function cell(value) {
+	if (typeof value === "number") return String(value).replace(".", ",");
+	return `"${(/^[=+\-@\t\r]/.test(value) ? `'${value}` : value).replaceAll("\"", "\"\"")}"`;
+}
+/** Magyar Excelhez: pontosvessző, tizedesvessző, és BOM az ékezetekhez. */
+function toCsv(rows) {
+	return `\uFEFF${rows.map((row) => row.map(cell).join(";")).join("\r\n")}\r\n`;
+}
+// src/pay.ts
+var MAX_ADJUSTMENT = 1e6;
+var IN_MONTH$1 = "BETWEEN ?1 || '-01' AND ?1 || '-31'";
+function parseMonth$1(value) {
+	return isMonth(value) ? value : fail("Nincs ilyen hónap.", 404);
+}
+function isHours(value) {
+	return typeof value === "number" && value >= 0 && value <= 24 && Number.isInteger(value * 4);
+}
+async function readHours(db) {
+	const { results } = await db.prepare("SELECT kind, hours FROM staffing").all();
+	const read = (kind) => results.find((row) => row.kind === kind)?.hours ?? 0;
+	return {
+		long: read("long"),
+		short: read("short")
+	};
+}
+function toRates(row) {
+	return {
+		payType: row.pay_type,
+		longDayRate: row.long_day_rate ?? 0,
+		shortDayRate: row.short_day_rate ?? 0,
+		hourlyRate: row.hourly_rate ?? 0,
+		longHours: row.long_hours,
+		shortHours: row.short_hours
+	};
+}
+/** Egy hónap összes bérszámítási adata; "only" megadásakor kizárólag azé az egy emberé. */
+async function readPay(db, month, users, only) {
+	const read = async (sql, column) => {
+		return (await (only ? db.prepare(`${sql} AND ${column} = ?2`).bind(month, only) : db.prepare(sql).bind(month)).all()).results;
+	};
+	const [hours, approvedAt, work, changes, rates] = await Promise.all([
+		readHours(db),
+		db.prepare("SELECT month FROM approved_months WHERE month = ?").bind(month).first(),
+		read(`SELECT a.user_id, a.day, d.kind, a.job FROM approved_assignments a
+			 JOIN approved_days d ON d.day = a.day WHERE a.day ${IN_MONTH$1}`, "a.user_id"),
+		read(`SELECT * FROM work_changes WHERE day ${IN_MONTH$1}`, "user_id"),
+		read("SELECT * FROM month_rates WHERE month = ?1", "user_id")
+	]);
+	const now = today();
+	return {
+		hours,
+		approved: approvedAt !== null,
+		people: users.map((user) => {
+			const current = toRates({
+				...user,
+				pay_type: user.pay_type ?? "daily",
+				long_hours: hours.long,
+				short_hours: hours.short
+			});
+			const saved = rates.find((row) => row.user_id === user.id);
+			const used = saved ? toRates(saved) : current;
+			const days = new Map(work.filter((row) => row.user_id === user.id).map((row) => [row.day, {
+				kind: row.kind,
+				afternoon: row.job === "délutános"
+			}]));
+			const own = new Map(changes.filter((row) => row.user_id === user.id).map((row) => [row.day, {
+				absent: row.absent === 1,
+				hours: row.hours,
+				adjustment: row.adjustment,
+				note: row.note
+			}]));
+			return {
+				id: user.id,
+				name: user.name,
+				archived: user.archived_at !== null,
+				ratesDiffer: JSON.stringify(used) !== JSON.stringify(current),
+				pay: monthPay(used, days, own, now)
+			};
+		})
+	};
+}
+async function readTeam(db, month) {
+	const { results: users } = await db.prepare("SELECT * FROM users WHERE role = 'employee'").all();
+	const collator = new Intl.Collator("hu");
+	const team = await readPay(db, month, users);
+	return {
+		...team,
+		people: team.people.filter((person) => !person.archived || person.pay.lines.length > 0).toSorted((a, b) => collator.compare(a.name, b.name))
+	};
+}
+/** Kizárólag a bejelentkezett alkalmazott saját keresete. */
+var myPay = new Hono().get("/:month", async (c) => {
+	const user = c.get("user");
+	if (user.role !== "employee") fail("Ez az oldal az alkalmazottaké.", 403);
+	const month = parseMonth$1(c.req.param("month"));
+	const { approved, people } = await readPay(c.env.DB, month, [user], user.id);
+	const [own] = people;
+	return own ? c.json({
+		approved,
+		pay: own.pay
+	}) : fail("Nincs ilyen alkalmazott.", 404);
+});
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var teamPay = new Hono().put("/hours", async (c) => {
+	const { long, short } = await readBody(c);
+	if (!isHours(long) || !isHours(short)) return fail("Az óraszám 0 és 24 közötti legyen, negyedórás pontossággal.");
+	await c.env.DB.batch([c.env.DB.prepare("UPDATE staffing SET hours = CASE kind WHEN 'long' THEN ? ELSE ? END").bind(long, short), c.env.DB.prepare("UPDATE month_rates SET long_hours = ?, short_hours = ? WHERE month >= ?").bind(long, short, today().slice(0, 7))]);
+	return c.json({ ok: true });
+}).get("/:month", async (c) => c.json(await readTeam(c.env.DB, parseMonth$1(c.req.param("month"))))).get("/:month/csv", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const { people } = await readTeam(c.env.DB, month);
+	const csv = toCsv([
+		[
+			"Hónap",
+			"Név",
+			"Bérezés",
+			"Hosszú napok",
+			"Rövid napok",
+			"Délutános műszakok",
+			"Órák",
+			"Napok/órák után (Ft)",
+			"Pótlék és levonás (Ft)",
+			"Összesen bruttó (Ft)",
+			"Megjegyzések"
+		],
+		...people.map(({ name, pay }) => [
+			month,
+			name,
+			pay.rates.payType === "daily" ? "napibéres" : "órabéres",
+			pay.longDays,
+			pay.shortDays,
+			pay.afternoonDays,
+			pay.hours ?? "",
+			pay.total - pay.adjustments,
+			pay.adjustments,
+			pay.total,
+			pay.lines.filter((line) => line.note).map((line) => `${line.day}: ${line.note}`).join(" | ")
+		]),
+		["Tájékoztató jellegű kimutatás, nem hivatalos bérszámfejtés."]
+	]);
+	return c.body(csv, 200, {
+		"Content-Type": "text/csv; charset=utf-8",
+		"Content-Disposition": `attachment; filename="napolizza-kereset-${month}.csv"`
+	});
+}).post("/:month/:id/rates", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
+	await c.env.DB.batch([c.env.DB.prepare("DELETE FROM month_rates WHERE user_id = ? AND month = ?").bind(id, month), c.env.DB.prepare(`INSERT INTO month_rates
+				 SELECT id, ?, pay_type, long_day_rate, short_day_rate, hourly_rate,
+					(SELECT hours FROM staffing WHERE kind = 'long'),
+					(SELECT hours FROM staffing WHERE kind = 'short')
+				 FROM users WHERE id = ?`).bind(month, id)]);
+	return c.json(await readTeam(c.env.DB, month));
+}).put("/:month/:id/days/:day", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const user = await findEmployee(c.env.DB, c.req.param("id"));
+	const day = c.req.param("day");
+	if (!daysIn(month).includes(day)) fail("Nincs ilyen nap.", 404);
+	const body = await readBody(c);
+	const absent = body["absent"] === true;
+	const { hours, adjustment } = body;
+	const note = text(body, "note").trim();
+	if (hours !== null && !isHours(hours)) return fail("Az óraszám 0 és 24 közötti legyen, negyedórás pontossággal.");
+	if (typeof adjustment !== "number" || !Number.isInteger(adjustment) || Math.abs(adjustment) > MAX_ADJUSTMENT) return fail("A pótlék vagy levonás legfeljebb 1 000 000 Ft lehet, egész forintban.");
+	if (note.length > 200) return fail("A megjegyzés legfeljebb 200 karakter lehet.");
+	if (adjustment !== 0 && !note) return fail("Írd meg, miért jár a pótlék vagy a levonás.");
+	if (!await c.env.DB.prepare("SELECT 1 FROM approved_assignments WHERE user_id = ? AND day = ?").bind(user.id, day).first() && (absent || hours !== null)) return fail("Erre a napra nincs jóváhagyott beosztása, csak pótlék vagy levonás rögzíthető.");
+	await (absent || hours !== null || adjustment !== 0 || note ? c.env.DB.prepare(`INSERT INTO work_changes (user_id, day, absent, hours, adjustment, note)
+					 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, day) DO UPDATE SET
+						absent = excluded.absent, hours = excluded.hours,
+						adjustment = excluded.adjustment, note = excluded.note`).bind(user.id, day, Number(absent), hours, adjustment, note).run() : c.env.DB.prepare("DELETE FROM work_changes WHERE user_id = ? AND day = ?").bind(user.id, day).run());
+	return c.json(await readTeam(c.env.DB, month));
+});
+// src/lib/propose.ts
+var LONG_WEIGHT = 2;
+/** Minél egyenetlenebb a terhelés, annál nagyobb; ezt csökkentjük. */
+function cost(load) {
+	return (load.long + load.short) ** 2 + LONG_WEIGHT * load.long ** 2;
+}
+/**
+* Megpróbálja a megadott embereket a nap helyeire ültetni. Aki mindkét munkakört tudja, azt
+* szükség esetén átülteti, hogy más is beférjen. Ha nem megy mindenkivel, null az eredmény.
+*/
+function seat(people, day) {
+	const places = [...Array.from({ length: day.needPizzaiolo }, () => "pizzaiolo"), ...Array.from({ length: day.needPultos }, () => "pultos"), ...Array.from({ length: day.needDelutanos ?? 0 }, () => "délutános")];
+	const taken = /* @__PURE__ */ new Map();
+	const place = (person, tried) => {
+		for (const [index, job] of places.entries()) {
+			if (!(job === "pultos" ? person.isPultos : person.isPizzaiolo) || job !== "délutános" && person.afternoonOnly?.has(day.day) || tried.has(index)) continue;
+			tried.add(index);
+			const sitting = taken.get(index);
+			if (!sitting || place(sitting, tried)) {
+				taken.set(index, person);
+				return true;
+			}
+		}
+		return false;
+	};
+	for (const person of people) if (!place(person, /* @__PURE__ */ new Set())) return null;
+	return new Map([...taken].map(([index, person]) => [person, places[index] ?? "pultos"]));
+}
+/**
+* Beosztás-javaslat. Csak elérhető embert oszt be, a saját munkakörébe, naponta egyszer.
+*
+* 1. Minden napot a lehető legtöbb emberrel tölt fel, mindig a legkevésbé terhelteket választva.
+* 2. Ezután addig ad át napokat (akár több emberen keresztül), amíg a terhelés egyenletesebb lesz.
+*    Az átadás a betöltött helyek számát nem csökkenti.
+*/
+function propose(days, people) {
+	const loads = new Map(people.map((person) => [person, { ...person.fixed }]));
+	const loadOf = (person) => loads.get(person) ?? {
+		long: 0,
+		short: 0
+	};
+	const costWith = (person, kind, change) => {
+		const load = loadOf(person);
+		return cost({
+			...load,
+			[kind]: load[kind] + change
+		}) - cost(load);
+	};
+	const teams = /* @__PURE__ */ new Map();
+	const candidates = (day) => people.filter((person) => person.available.has(day.day) || person.afternoonOnly?.has(day.day));
+	const spare = (day) => candidates(day).length - day.needPizzaiolo - day.needPultos - (day.needDelutanos ?? 0) - (day.kind === "long" ? .5 : 0);
+	for (const day of days.toSorted((a, b) => spare(a) - spare(b))) {
+		const team = [];
+		const order = candidates(day).toSorted((a, b) => costWith(a, day.kind, 1) - costWith(b, day.kind, 1));
+		for (const person of order) if (seat([...team, person], day)) team.push(person);
+		for (const person of team) loadOf(person)[day.kind] += 1;
+		teams.set(day, team);
+	}
+	const swap = (team, from, to) => team.map((person) => person === from ? to : person);
+	/** Keres egy napot, amelyet "from" átadhat "to"-nak. */
+	const findHandover = (from, to, kind) => days.find((day) => {
+		const team = teams.get(day) ?? [];
+		return day.kind === kind && (to.available.has(day.day) || to.afternoonOnly?.has(day.day)) && team.includes(from) && !team.includes(to) && seat(swap(team, from, to), day) !== null;
+	});
+	/** Átad egy napot "start"-tól a legrövidebb láncon valakinek, akivel egyenletesebb lesz. */
+	const balanceFrom = (start, kind) => {
+		const gain = costWith(start, kind, -1);
+		const previous = /* @__PURE__ */ new Map();
+		const queue = [start];
+		for (const from of queue) for (const to of people) {
+			if (to === start || previous.has(to) || !findHandover(from, to, kind)) continue;
+			previous.set(to, from);
+			queue.push(to);
+			if (gain + costWith(to, kind, 1) >= 0) continue;
+			const undo = new Map(teams);
+			let receiver = to;
+			while (receiver !== start) {
+				const giver = previous.get(receiver) ?? start;
+				const day = findHandover(giver, receiver, kind);
+				if (!day) break;
+				teams.set(day, swap(teams.get(day) ?? [], giver, receiver));
+				receiver = giver;
+			}
+			if (receiver === start) {
+				loadOf(start)[kind] -= 1;
+				loadOf(to)[kind] += 1;
+				return true;
+			}
+			for (const [day, team] of undo) teams.set(day, team);
+		}
+		return false;
+	};
+	let improved = true;
+	while (improved) improved = people.some((person) => balanceFrom(person, "long") || balanceFrom(person, "short"));
+	return new Map(days.map((day) => [day.day, [...seat(teams.get(day) ?? [], day) ?? []].map(([person, job]) => ({
+		userId: person.id,
+		job
+	}))]));
+}
+// src/schedule.ts
+var MAX_NEED = 20;
+var NOBODY = {
+	needPizzaiolo: 0,
+	needPultos: 0
+};
+var IN_MONTH = "day BETWEEN ?1 || '-01' AND ?1 || '-31'";
+function parseMonth(value) {
+	return isMonth(value) ? value : fail("Nincs ilyen hónap.", 404);
+}
+function isKind(value) {
+	return value === "long" || value === "short";
+}
+function defaultKind(day) {
+	return weekday(day) >= 4 ? "long" : "short";
+}
+/** Délutános (17-21) pizzaiolo hely: alapból pénteken egy. */
+function defaultDelutanos(day) {
+	return weekday(day) === 4 ? 1 : 0;
+}
+function parseNeed(value) {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAX_NEED ? value : fail(`A létszám 0 és ${MAX_NEED} közötti egész szám legyen.`);
+}
+async function readStaffing(db) {
+	const { results } = await db.prepare("SELECT * FROM staffing").all();
+	const read = (kind) => {
+		const row = results.find((candidate) => candidate.kind === kind);
+		return {
+			needPizzaiolo: row?.need_pizzaiolo ?? 1,
+			needPultos: row?.need_pultos ?? 1
+		};
+	};
+	return {
+		long: read("long"),
+		short: read("short")
+	};
+}
+function groupByDay(rows) {
+	const byDay = /* @__PURE__ */ new Map();
+	for (const row of rows) {
+		const list = byDay.get(row.day) ?? [];
+		list.push({
+			userId: row.user_id,
+			job: row.job
+		});
+		byDay.set(row.day, list);
+	}
+	return byDay;
+}
+var signature = (rows) => rows.map((row) => `${row.day} ${row.user_id} ${row.job}`).toSorted().join("\n");
+async function readDraft(db, month, me) {
+	const [staffing, opening] = await Promise.all([readStaffing(db), readOpening(db)]);
+	const now = today();
+	const inMonth = async (sql) => (await db.prepare(sql).bind(month).all()).results;
+	const [overrides, draft, approved, approvedDays, marks] = await Promise.all([
+		inMonth(`SELECT * FROM schedule_days WHERE ${IN_MONTH}`),
+		inMonth(`SELECT * FROM assignments WHERE ${IN_MONTH}`),
+		inMonth(`SELECT * FROM approved_assignments WHERE ${IN_MONTH}`),
+		inMonth(`SELECT * FROM approved_days WHERE ${IN_MONTH}`),
+		inMonth(`SELECT * FROM availability WHERE ${IN_MONTH}`)
+	]);
+	const { results: users } = await db.prepare("SELECT * FROM users").all();
+	const overrideOf = new Map(overrides.map((row) => [row.day, row]));
+	const assigned = groupByDay(draft);
+	const days = daysIn(month).map((day) => {
+		const override = overrideOf.get(day);
+		const kind = override?.kind ?? defaultKind(day);
+		const base = isOpen(opening, day) ? staffing[kind] : NOBODY;
+		return {
+			day,
+			kind,
+			needPizzaiolo: override?.need_pizzaiolo ?? base.needPizzaiolo,
+			needPultos: override?.need_pultos ?? base.needPultos,
+			needDelutanos: override?.need_delutanos ?? (isOpen(opening, day) ? defaultDelutanos(day) : 0),
+			assignments: assigned.get(day) ?? []
+		};
+	});
+	const marksOf = /* @__PURE__ */ new Map();
+	for (const mark of marks) marksOf.set(mark.user_id, {
+		...marksOf.get(mark.user_id),
+		[mark.day]: mark.status
+	});
+	const inDraft = new Set(draft.map((row) => row.user_id));
+	const own = users.find((user) => user.id === me);
+	const collator = new Intl.Collator("hu");
+	const approvedKind = new Map(approvedDays.map((row) => [row.day, row.kind]));
+	return {
+		days,
+		closed: daysIn(month).filter((day) => !isOpen(opening, day)),
+		opening: opening.filter((_, index) => (opening[index + 1]?.from_day ?? "9999") > now).map((row) => ({
+			from: row.from_day,
+			days: Array.from(row.days, (day) => day === "1")
+		})),
+		people: users.filter((user) => inDraft.has(user.id) || user.archived_at === null && (user.role === "employee" || user.is_pizzaiolo + user.is_pultos > 0)).map((user) => ({
+			id: user.id,
+			name: user.name,
+			isPizzaiolo: user.is_pizzaiolo === 1,
+			isPultos: user.is_pultos === 1,
+			archived: user.archived_at !== null,
+			owner: user.role === "admin",
+			days: marksOf.get(user.id) ?? {}
+		})).toSorted((a, b) => collator.compare(a.name, b.name)),
+		staffing,
+		me: {
+			isPizzaiolo: own?.is_pizzaiolo === 1,
+			isPultos: own?.is_pultos === 1
+		},
+		approved: approvedDays.length > 0,
+		changed: approvedDays.length > 0 && (signature(draft) !== signature(approved) || days.some((day) => approvedKind.get(day.day) !== day.kind))
+	};
+}
+async function parseAssignments(db, value, current) {
+	if (!Array.isArray(value) || value.length > 60) return fail("Hibás beosztás.");
+	const items = value;
+	const { results: users } = await db.prepare("SELECT * FROM users").all();
+	const result = [];
+	for (const item of items) {
+		if (typeof item !== "object" || item === null || !("userId" in item) || !("job" in item)) return fail("Hibás beosztás.");
+		const { userId, job } = item;
+		const user = users.find((candidate) => candidate.id === userId);
+		if (!user || job !== "pizzaiolo" && job !== "pultos" && job !== "délutános") return fail("Hibás beosztás.");
+		if (result.some((other) => other.userId === user.id)) return fail(`${user.name} egy napon csak egy helyre osztható be.`);
+		const kept = current.some((other) => other.userId === user.id && other.job === job);
+		if (!kept && user.archived_at !== null) return fail(`${user.name} archivált, nem osztható be.`);
+		if (!kept && (job === "pultos" ? user.is_pultos : user.is_pizzaiolo) !== 1) return fail(job === "délutános" ? `${user.name} nem pizzaiolo, ezért délutánosnak sem osztható be.` : `${user.name} nem ${job}.`);
+		result.push({
+			userId: user.id,
+			job
+		});
+	}
+	return result;
+}
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var draftSchedule = new Hono().put("/staffing", async (c) => {
+	const body = await readBody(c);
+	const statements = ["long", "short"].map((kind) => {
+		const value = body[kind];
+		if (typeof value !== "object" || value === null) return fail("Hibás kérés.");
+		return c.env.DB.prepare("UPDATE staffing SET need_pizzaiolo = ?, need_pultos = ? WHERE kind = ?").bind(parseNeed("needPizzaiolo" in value ? value.needPizzaiolo : null), parseNeed("needPultos" in value ? value.needPultos : null), kind);
+	});
+	await c.env.DB.batch(statements);
+	return c.json({ ok: true });
+}).put("/me", async (c) => {
+	const body = await readBody(c);
+	await c.env.DB.prepare("UPDATE users SET is_pizzaiolo = ?, is_pultos = ? WHERE id = ?").bind(Number(body["isPizzaiolo"] === true), Number(body["isPultos"] === true), c.get("user").id).run();
+	return c.json({ ok: true });
+}).get("/:month", async (c) => c.json(await readDraft(c.env.DB, parseMonth(c.req.param("month")), c.get("user").id))).put("/:month/days/:day", async (c) => {
+	const month = parseMonth(c.req.param("month"));
+	const day = c.req.param("day");
+	if (!daysIn(month).includes(day)) fail("Nincs ilyen nap.", 404);
+	const body = await readBody(c);
+	const { kind } = body;
+	if (!isKind(kind)) return fail("Válaszd ki, hogy hosszú vagy rövid nap.");
+	const needPizzaiolo = parseNeed(body["needPizzaiolo"]);
+	const needPultos = parseNeed(body["needPultos"]);
+	const needDelutanos = parseNeed(body["needDelutanos"] ?? 0);
+	const { results } = await c.env.DB.prepare("SELECT * FROM assignments WHERE day = ?").bind(day).all();
+	const assignments = await parseAssignments(c.env.DB, body["assignments"], groupByDay(results).get(day) ?? []);
+	const dayOpen = isOpen(await readOpening(c.env.DB), day);
+	const base = dayOpen ? (await readStaffing(c.env.DB))[kind] : NOBODY;
+	const baseDelutanos = dayOpen ? defaultDelutanos(day) : 0;
+	await c.env.DB.batch([
+		c.env.DB.prepare(`INSERT INTO schedule_days (day, kind, need_pizzaiolo, need_pultos, need_delutanos) VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT (day) DO UPDATE SET kind = excluded.kind,
+					need_pizzaiolo = excluded.need_pizzaiolo, need_pultos = excluded.need_pultos, need_delutanos = excluded.need_delutanos`).bind(day, kind === defaultKind(day) ? null : kind, needPizzaiolo === base.needPizzaiolo ? null : needPizzaiolo, needPultos === base.needPultos ? null : needPultos, needDelutanos === baseDelutanos ? null : needDelutanos),
+		c.env.DB.prepare("DELETE FROM assignments WHERE day = ?").bind(day),
+		...assignments.map((item) => c.env.DB.prepare("INSERT INTO assignments (day, user_id, job) VALUES (?, ?, ?)").bind(day, item.userId, item.job))
+	]);
+	return c.json({ ok: true });
+}).post("/:month/propose", async (c) => {
+	const month = parseMonth(c.req.param("month"));
+	const now = today();
+	const draft = await readDraft(c.env.DB, month, c.get("user").id);
+	const past = draft.days.filter((day) => day.day < now);
+	const open = draft.days.filter((day) => day.day >= now);
+	if (open.length === 0) fail("Ez a hónap már elmúlt, nem készíthető hozzá javaslat.");
+	const worked = (userId, kind) => past.filter((day) => day.kind === kind && day.assignments.some((item) => item.userId === userId)).length;
+	const owners = new Set(draft.people.filter((person) => person.owner).map((person) => person.id));
+	const ownersOn = (day) => day.assignments.filter((item) => owners.has(item.userId));
+	const left = (day, job, need) => Math.max(0, need - ownersOn(day).filter((item) => item.job === job).length);
+	const result = propose(open.map((day) => ({
+		...day,
+		needPizzaiolo: left(day, "pizzaiolo", day.needPizzaiolo),
+		needPultos: left(day, "pultos", day.needPultos),
+		needDelutanos: left(day, "délutános", day.needDelutanos ?? 0)
+	})), draft.people.filter((person) => !person.archived && !person.owner).map((person) => ({
+		id: person.id,
+		isPizzaiolo: person.isPizzaiolo,
+		isPultos: person.isPultos,
+		available: new Set(Object.keys(person.days).filter((day) => person.days[day] === "yes")),
+		afternoonOnly: new Set(Object.keys(person.days).filter((day) => person.days[day] === "afternoon")),
+		fixed: {
+			long: worked(person.id, "long"),
+			short: worked(person.id, "short")
+		}
+	})));
+	const rows = open.flatMap((day) => [...ownersOn(day), ...result.get(day.day) ?? []].map((item) => ({
+		day: day.day,
+		...item
+	})));
+	await c.env.DB.batch([c.env.DB.prepare(`DELETE FROM assignments WHERE ${IN_MONTH} AND day >= ?2`).bind(month, now), c.env.DB.prepare(`INSERT INTO assignments (day, user_id, job)
+				 SELECT value ->> 'day', value ->> 'userId', value ->> 'job' FROM json_each(?)`).bind(JSON.stringify(rows))]);
+	return c.json(await readDraft(c.env.DB, month, c.get("user").id));
+}).post("/:month/approve", async (c) => {
+	const month = parseMonth(c.req.param("month"));
+	const draft = await readDraft(c.env.DB, month, c.get("user").id);
+	if (draft.days.every((day) => day.assignments.length === 0)) fail("A beosztás még üres. Előbb készíts javaslatot, vagy ossz be valakit.");
+	const kinds = draft.days.map(({ day, kind }) => ({
+		day,
+		kind
+	}));
+	await c.env.DB.batch([
+		c.env.DB.prepare(`DELETE FROM approved_assignments WHERE ${IN_MONTH}`).bind(month),
+		c.env.DB.prepare(`DELETE FROM approved_days WHERE ${IN_MONTH}`).bind(month),
+		c.env.DB.prepare(`INSERT INTO approved_assignments (day, user_id, job)
+				 SELECT day, user_id, job FROM assignments WHERE ${IN_MONTH}`).bind(month),
+		c.env.DB.prepare(`INSERT INTO approved_days (day, kind)
+				 SELECT value ->> 'day', value ->> 'kind' FROM json_each(?)`).bind(JSON.stringify(kinds)),
+		c.env.DB.prepare(`INSERT INTO approved_months (month, approved_at) VALUES (?, ?)
+				 ON CONFLICT (month) DO UPDATE SET approved_at = excluded.approved_at`).bind(month, Date.now()),
+		saveMonthRates(c.env.DB, month)
+	]);
+	return c.json(await readDraft(c.env.DB, month, c.get("user").id));
+});
+/** A jóváhagyott beosztás, minden bejelentkezett felhasználónak. Béradat nincs benne. */
+var approvedSchedule = new Hono().get("/", async (c) => {
+	const { results } = await c.env.DB.prepare(`SELECT approved_months.month FROM approved_months
+			 LEFT JOIN schedule_seen ON schedule_seen.month = approved_months.month
+				AND schedule_seen.user_id = ?
+			 WHERE approved_months.month >= ?
+				AND approved_months.approved_at > COALESCE(schedule_seen.approved_at, 0)
+			 ORDER BY approved_months.month`).bind(c.get("user").id, today().slice(0, 7)).all();
+	return c.json(results.map((row) => row.month));
+}).get("/:month", async (c) => {
+	const month = parseMonth(c.req.param("month"));
+	const { results: days } = await c.env.DB.prepare(`SELECT * FROM approved_days WHERE ${IN_MONTH} ORDER BY day`).bind(month).all();
+	const { results: rows } = await c.env.DB.prepare(`SELECT day, user_id, job, users.name FROM approved_assignments
+			 JOIN users ON users.id = user_id WHERE ${IN_MONTH}`).bind(month).all();
+	const opening = await readOpening(c.env.DB);
+	const collator = new Intl.Collator("hu");
+	const me = c.get("user").id;
+	return c.json({
+		approved: days.length > 0,
+		days: days.map(({ day, kind }) => ({
+			day,
+			kind,
+			closed: !isOpen(opening, day),
+			team: rows.filter((row) => row.day === day).map((row) => ({
+				name: row.name,
+				job: row.job,
+				me: row.user_id === me
+			})).toSorted((a, b) => collator.compare(a.job, b.job) || collator.compare(a.name, b.name))
+		}))
+	});
+}).post("/:month/seen", async (c) => {
+	await c.env.DB.prepare(`INSERT INTO schedule_seen (user_id, month, approved_at)
+			 SELECT ?, month, approved_at FROM approved_months WHERE month = ?
+			 ON CONFLICT (user_id, month) DO UPDATE SET approved_at = excluded.approved_at`).bind(c.get("user").id, parseMonth(c.req.param("month"))).run();
+	return c.json({ ok: true });
+});
+// src/stock.ts
+var MAX_ITEMS = 200;
+var MAX_AMOUNT = 1e5;
+var currentDay = () => thursdayOf(workDay());
+function isAmount(value) {
+	return typeof value === "number" && value >= 0 && value <= MAX_AMOUNT && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6;
+}
+async function readStock(db, day) {
+	const { results } = await db.prepare(`SELECT i.*, c.amount, c.counted_at, u.name AS user_name,
+				(SELECT p.amount FROM stock_counts p WHERE p.item_id = i.id AND p.day < ?1
+				 ORDER BY p.day DESC LIMIT 1) AS previous
+			 FROM stock_items i
+			 LEFT JOIN stock_counts c ON c.item_id = i.id AND c.day = ?1
+			 LEFT JOIN users u ON u.id = c.user_id
+			 WHERE i.from_day <= ?1 AND (i.removed = 0 OR c.amount IS NOT NULL)`).bind(day).all();
+	const current = day === currentDay();
+	const collator = new Intl.Collator("hu");
+	return {
+		day,
+		current,
+		items: results.filter((row) => !current || row.removed === 0).map((row) => ({
+			id: row.id,
+			name: row.name,
+			unit: row.unit,
+			target: row.target,
+			removed: row.removed === 1,
+			amount: row.amount,
+			previous: row.previous,
+			by: row.user_name,
+			at: row.counted_at
+		})).toSorted((a, b) => collator.compare(a.name, b.name))
+	};
+}
+async function parseItem(db, body, id) {
+	const name = text(body, "name").trim().replaceAll(/\s+/g, " ");
+	const unit = text(body, "unit").trim().replaceAll(/\s+/g, " ");
+	const { target } = body;
+	if (name.length === 0 || name.length > 60) fail("Add meg az alapanyag nevét, legfeljebb 60 karakterrel.");
+	if (unit.length === 0 || unit.length > 15) fail("Add meg a mértékegységet, legfeljebb 15 karakterrel.");
+	if (target !== null && !isAmount(target)) return fail("A szükséges mennyiség 0 és 100 000 közötti szám legyen.");
+	const { results } = await db.prepare("SELECT id, name FROM stock_items WHERE removed = 0").all();
+	const others = results.filter((row) => row.id !== id);
+	if (others.some((row) => row.name.toLocaleLowerCase("hu") === name.toLocaleLowerCase("hu"))) fail("Ilyen nevű alapanyag már van a listán.", 409);
+	if (others.length >= MAX_ITEMS) fail(`Legfeljebb ${MAX_ITEMS} alapanyag lehet a listán.`);
+	return {
+		name,
+		unit,
+		target
+	};
+}
+/** A heti számolás: minden bejelentkezett felhasználó látja és töltheti. */
+var stock = new Hono().get("/", async (c) => {
+	const { day, items } = await readStock(c.env.DB, currentDay());
+	return c.json({
+		day,
+		items: items.map(({ id, name, unit, amount, previous }) => ({
+			id,
+			name,
+			unit,
+			amount,
+			previous
+		}))
+	});
+}).put("/:id", async (c) => {
+	const id = c.req.param("id");
+	const { day, amount } = await readBody(c);
+	if (day !== currentDay()) return fail("Közben új hét kezdődött. Frissítettem a listát.");
+	if (amount !== null && !isAmount(amount)) return fail("A mennyiség 0 és 100 000 közötti szám legyen.");
+	if (!await c.env.DB.prepare("SELECT id FROM stock_items WHERE id = ? AND removed = 0").bind(id).first()) fail("Ez az alapanyag már nincs a listán. Frissítettem a listát.", 404);
+	await (amount === null ? c.env.DB.prepare("DELETE FROM stock_counts WHERE item_id = ? AND day = ?").bind(id, day) : c.env.DB.prepare(`INSERT INTO stock_counts (item_id, day, amount, user_id, counted_at) VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT (item_id, day) DO UPDATE SET amount = excluded.amount,
+						user_id = excluded.user_id, counted_at = excluded.counted_at`).bind(id, day, amount, c.get("user").id, Date.now())).run();
+	return c.json({ ok: true });
+});
+/** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+var stockAdmin = new Hono().get("/:day", async (c) => {
+	const day = c.req.param("day");
+	if (!isDay(day) || thursdayOf(day) !== day) fail("Nincs ilyen hét.", 404);
+	return c.json(await readStock(c.env.DB, day));
+}).post("/", async (c) => {
+	const { name, unit, target } = await parseItem(c.env.DB, await readBody(c), "");
+	const day = currentDay();
+	await c.env.DB.prepare("INSERT INTO stock_items (id, name, unit, target, from_day) VALUES (?, ?, ?, ?, ?)").bind(crypto.randomUUID(), name, unit, target, day).run();
+	return c.json(await readStock(c.env.DB, day), 201);
+}).put("/:id", async (c) => {
+	const id = c.req.param("id");
+	const { name, unit, target } = await parseItem(c.env.DB, await readBody(c), id);
+	const { meta } = await c.env.DB.prepare("UPDATE stock_items SET name = ?, unit = ?, target = ? WHERE id = ? AND removed = 0").bind(name, unit, target, id).run();
+	if (meta.changes === 0) fail("Nincs ilyen alapanyag.", 404);
+	return c.json(await readStock(c.env.DB, currentDay()));
+}).post("/:id/delete", async (c) => {
+	await c.env.DB.prepare("UPDATE stock_items SET removed = 1 WHERE id = ?").bind(c.req.param("id")).run();
+	return c.json(await readStock(c.env.DB, currentDay()));
+});
+// src/index.ts
+var LOCAL_HOSTS = /* @__PURE__ */ new Set([
+	"localhost",
+	"127.0.0.1",
+	"[::1]"
+]);
+var TOO_MANY = "Túl sok próbálkozás. Várj 15 percet, és próbáld újra.";
+var app = new Hono();
+app.onError((error, c) => {
+	if (error instanceof HTTPException) return c.json({ error: error.message }, error.status);
+	console.error(JSON.stringify({
+		message: "Váratlan hiba",
+		path: c.req.path,
+		error: error.stack
+	}));
+	return c.json({ error: "Váratlan hiba történt. Próbáld újra." }, 500);
+});
+app.use(async (c, next) => {
+	const url = new URL(c.req.url);
+	if (url.protocol === "http:" && !LOCAL_HOSTS.has(url.hostname)) {
+		url.protocol = "https:";
+		return c.redirect(url.href, 308);
+	}
+	await next();
+	c.res = new Response(c.res.body, c.res);
+	const headers = c.res.headers;
+	if (url.protocol === "https:") headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+	if (!headers.has("Content-Security-Policy")) headers.set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+	headers.set("X-Content-Type-Options", "nosniff");
+	headers.set("Referrer-Policy", "same-origin");
+	if (url.pathname.startsWith("/api/")) headers.set("Cache-Control", "no-store");
+});
+var api = new Hono();
+var smallBody = bodyLimit({
+	maxSize: 16384,
+	onError: () => fail("Túl nagy kérés.")
+});
+api.use(async (c, next) => /^\/api\/admin\/materials\/uploads\/[^/]+\/parts\/\d+$/.test(c.req.path) ? next() : smallBody(c, next));
+api.use(async (c, next) => {
+	if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+		if (c.req.header("Origin") !== new URL(c.req.url).origin) fail("Tiltott kérés.", 403);
+	}
+	await next();
+});
+api.post("/login", async (c) => {
+	const body = await readBody(c);
+	const username = text(body, "username").trim().toLowerCase().slice(0, 100);
+	const password = text(body, "password");
+	if (!username || !password) fail("Add meg a felhasználónevedet és a jelszavadat.");
+	if (password.length > 128) fail("Hibás felhasználónév vagy jelszó.", 401);
+	const ip = c.req.header("CF-Connecting-IP") ?? "helyi";
+	const userKey = `user:${username}`;
+	if (!await allowAttempt(c.env.DB, `ip:${ip}`, 30)) fail(TOO_MANY, 429);
+	if (!await allowAttempt(c.env.DB, userKey, 5)) fail(TOO_MANY, 429);
+	const user = await c.env.DB.prepare("SELECT * FROM users WHERE username = ? AND archived_at IS NULL").bind(username).first();
+	if (!user) await burnPasswordCheck(password);
+	if (!user || !await verifyPassword(password, user.password_hash)) return fail("Hibás felhasználónév vagy jelszó.", 401);
+	await clearAttempts(c.env.DB, userKey);
+	await startSession(c, c.env.DB, user.id);
+	return c.json(toProfile(user));
+});
+api.post("/logout", async (c) => {
+	await endSession(c, c.env.DB);
+	return c.json({ ok: true });
+});
+api.use(async (c, next) => {
+	const user = await readSession(c, c.env.DB);
+	if (!user) return fail("Jelentkezz be.", 401);
+	c.set("user", user);
+	return next();
+});
+api.get("/me", (c) => c.json(toProfile(c.get("user"))));
+api.post("/password", async (c) => {
+	const user = c.get("user");
+	const body = await readBody(c);
+	const key = `password:${user.id}`;
+	if (!await allowAttempt(c.env.DB, key, 5)) fail(TOO_MANY, 429);
+	if (user.must_change_password === 0 && !await verifyPassword(text(body, "currentPassword"), user.password_hash)) fail("A jelenlegi jelszó nem jó.");
+	const password = parseNewPassword(text(body, "newPassword"), user.username);
+	if (await verifyPassword(password, user.password_hash)) fail("Az új jelszó különbözzön a régitől.");
+	const hash = await hashPassword(password);
+	await c.env.DB.batch([c.env.DB.prepare("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?").bind(hash, user.id), c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id)]);
+	await clearAttempts(c.env.DB, key);
+	await startSession(c, c.env.DB, user.id);
+	return c.json(toProfile({
+		...user,
+		must_change_password: 0
+	}));
+});
+api.use(async (c, next) => {
+	if (c.get("user").must_change_password === 1) fail("Előbb változtasd meg a jelszavadat.", 403);
+	await next();
+});
+api.route("/availability", myAvailability);
+api.route("/schedule", approvedSchedule);
+api.route("/pay", myPay);
+api.route("/checklist", todayLists);
+api.route("/materials", materials);
+api.route("/stock", stock);
+api.use("/admin/*", async (c, next) => {
+	if (c.get("user").role !== "admin") fail("Ehhez nincs jogosultságod.", 403);
+	await next();
+});
+api.route("/admin/employees", employees);
+api.route("/admin/availability", teamAvailability);
+api.route("/admin/schedule", draftSchedule);
+api.route("/admin/pay", teamPay);
+api.route("/admin/checklists", checklists);
+api.route("/admin/opening", opening);
+api.route("/admin/materials", materialAdmin);
+api.route("/admin/stock", stockAdmin);
+api.all("*", () => fail("Nincs ilyen oldal.", 404));
+app.route("/api", api);
+
+/** Délutános műszak a felületen: a lefordított felület javítása kiszolgáláskor (nincs meg a forrása). */
+var FRONT_FILE = "/assets/index-COghpdJm.js";
+var FRONT_PATCHES = [["var rn=[`pizzaiolo`,`pultos`],", "var rn=[`pizzaiolo`,`pultos`,`délutános`],"], ["on=(e,t)=>t===`pizzaiolo`?e.needPizzaiolo:e.needPultos,", "on=(e,t)=>t===`pizzaiolo`?e.needPizzaiolo:t===`délutános`?e.needDelutanos??0:e.needPultos,"], ["sn=(e,t)=>e===`pizzaiolo`?{needPizzaiolo:t}:{needPultos:t},", "sn=(e,t)=>e===`pizzaiolo`?{needPizzaiolo:t}:e===`délutános`?{needDelutanos:t}:{needPultos:t},"], ["rn.map(r=>W(ln,{label:r,value:on(t[e],r)", "rn.slice(0,2).map(r=>W(ln,{label:r,value:on(t[e],r)"], ["r=o===`pizzaiolo`?e.isPizzaiolo:e.isPultos;", "r=o===`pultos`?e.isPultos:e.isPizzaiolo;"], ["if(e.absent)return`nem dolgozott`;let t=e.kind===`long`", "if(e.absent)return`nem dolgozott`;if(e.afternoon)return`délutános (17–21), ${Vt(e.paidHours??0)}`;let t=e.kind===`long`"], ["[`${e.shortDays} rövid nap × ${G(t.shortDayRate)}`,e.shortDays*t.shortDayRate]]:", "[`${e.shortDays} rövid nap × ${G(t.shortDayRate)}`,e.shortDays*t.shortDayRate],...(e.afternoonDays>0?[[`${e.afternoonDays} délutános`,e.afternoonPay]]:[])]:"], ["function Qt(e){let t=`${e.longDays} hosszú, ${e.shortDays} rövid nap`;", "function Qt(e){let t=`${e.longDays} hosszú, ${e.shortDays} rövid nap${e.afternoonDays>0?`, ${e.afternoonDays} délutános`:``}`;"]];
+var FRONT_PATCHES_2 = [["var ct={yes:`dolgoznék`,no:`nem tudok`},lt={yes:`dolgozna`,no:`nem tud`};", "var ct={yes:`dolgoznék`,afternoon:`pénteken csak délután (17–21)`,no:`nem tudok`},lt={yes:`dolgozna`,afternoon:`csak délután`,no:`nem tud`};"], ["function dt(e){return e===void 0?`yes`:e===`yes`?`no`:null}", "function dt(e,d){return e===void 0?`yes`:e===`yes`?(d&&B(d)===4?`afternoon`:`no`):e===`afternoon`?`no`:null}"], ["W(`li`,{children:[W(`span`,{class:`mark mark-no`}),` `,e.no]}),", "W(`li`,{children:[W(`span`,{class:`mark mark-afternoon`}),` `,e.afternoon]}),W(`li`,{children:[W(`span`,{class:`mark mark-no`}),` `,e.no]}),"], ["u({[e]:dt(i)})", "u({[e]:dt(i,e)})"], ["d(e.id,t,dt(n))", "d(e.id,t,dt(n,t))"], ["egyszer, ha dolgoznál, kétszer, ha nem tudsz.", "egyszer, ha dolgoznál, kétszer, ha nem tudsz. Pénteken kétszer: csak délután (17–21), háromszor: nem tudsz."], ["class:r===`yes`||n.owner?`pick-note`", "class:r===`yes`||n.owner||r===`afternoon`&&o===`délutános`?`pick-note`"], ["{yes:`dolgozna`,no:`nem tud`}[r]", "{yes:`dolgozna`,afternoon:`csak délután`,no:`nem tud`}[r]"], ["return!r?.owner&&r?.days[t.day]!==`yes`}", "return!r?.owner&&r?.days[t.day]!==`yes`&&!(r?.days[t.day]===`afternoon`&&e.job===`délutános`)}"]];
+/** Adminnál a Teendők a Kereset helyén. */
+var FRONT_PATCHES_3 = [["{id:`kereset`,label:`Kereset`},{id:`keszlet`,label:`Készlet`},{id:`teendok`,label:`Teendők`},{id:`oktatas`,label:`Oktatás`},{id:`csapat`,label:`Csapat`}","{id:`teendok`,label:`Teendők`},{id:`keszlet`,label:`Készlet`},{id:`kereset`,label:`Kereset`},{id:`oktatas`,label:`Oktatás`},{id:`csapat`,label:`Csapat`}"]];
+var CSS_FILE = "/assets/index-DLL1E4Mc.css";
+var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}";
+app.get(CSS_FILE, async (c) => {
+	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
+	if (!res.ok) return res;
+	const body = await res.text() + "\n" + CSS_EXTRA;
+	const headers = new Headers(res.headers);
+	headers.delete("ETag");
+	headers.delete("Content-Length");
+	headers.set("Cache-Control", "no-cache");
+	return new Response(body, { status: 200, headers });
+});
+app.get(FRONT_FILE, async (c) => {
+	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
+	if (!res.ok) return res;
+	let body = await res.text();
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3]) body = body.replace(from, () => to);
+	const headers = new Headers(res.headers);
+	headers.delete("ETag");
+	headers.delete("Content-Length");
+	headers.set("Cache-Control", "no-cache");
+	return new Response(body, { status: 200, headers });
+});
+app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+// \0virtual:cloudflare/worker-entry
+var worker_entry_default = app ?? {};
+export { worker_entry_default as default };

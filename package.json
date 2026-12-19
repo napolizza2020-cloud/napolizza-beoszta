@@ -1,0 +1,16 @@
+{
+	"name": "napolizza-beosztas",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "wrangler dev",
+		"check": "wrangler deploy --dry-run --outdir .build",
+		"deploy": "wrangler deploy"
+	},
+	"dependencies": {
+		"hono": "^5.0.0"
+	},
+	"devDependencies": {
+		"wrangler": "^4.0.0"
+	}
+}
