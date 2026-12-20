@@ -2432,7 +2432,7 @@ async function checkNear(db, position) {
 }
 /** Ennyi perccel a kezdés után szólunk, ha valaki még nem indította el a műszakot. */
 var LATE_ALERT = 10;
-/** Cron (5 percenként): aki a kezdés után LATE_ALERT perccel sem indította el a műszakot, arról szól a tulajdonosnak, és emlékezteti a dolgozót. */
+/** Cron (5 percenként): aki a kezdés után LATE_ALERT perccel sem indította el a műszakot, arról szól a tulajdonosnak, és emlékezteti a dolgozót; záráskor emlékeztet a lezárásra. */
 async function lateWatch(db, now = new Date()) {
 	await Promise.all([ensureClockTables(db), ensurePushTables(db), ensureSickTable(db)]);
 	if (!await db.prepare("SELECT 1 FROM clock_place WHERE id = 1").first()) return 0;
@@ -2456,6 +2456,18 @@ async function lateWatch(db, now = new Date()) {
 		const name = users.find((u) => u.id === row.user_id)?.name ?? "Egy kolléga";
 		sent += await notifyUsers(db, admins, { title: `${name} még nem indította el a műszakot`, body: `Ma ${time.label} van beosztva (${row.job}), és még nem nyomta meg a Műszak indítása gombot.`, url: "/#/kezdolap" });
 		sent += await notifyUsers(db, [row.user_id], { title: "Nem indítottad el a műszakot", body: `Ma ${time.label} vagy beosztva. Ha már a pizzériában vagy, nyomd meg a Műszak indítása gombot.`, url: "/#/kezdolap" });
+	}
+	// Zárás környékén emlékeztető a lezárásra: záráskor, és ha még nyitva van, amikor a túlóra eléri a felső határt.
+	const { results: open } = await db.prepare("SELECT * FROM shift_clock WHERE day = ? AND end_at IS NULL AND plan_to IS NOT NULL").bind(day).all();
+	for (const row of open) {
+		const end = minutes(row.plan_to);
+		const step = minute >= end + MAX_OVERTIME ? "max" : minute >= end ? "zaras" : null;
+		if (!step) continue;
+		const { meta } = await db.prepare("INSERT OR IGNORE INTO push_sent (key, sent_at) VALUES (?, ?)").bind(`close:${step}:${day}:${row.user_id}`, Date.now()).run();
+		if (meta.changes !== 1) continue;
+		sent += await notifyUsers(db, [row.user_id], step === "zaras"
+			? { title: "Zárás: ne felejtsd el lezárni a műszakot", body: "Amikor végeztél és indulsz, nyomd meg a Műszak befejezése gombot, még a pizzériában. Ha nem zárod le, nem számít túlóra.", url: "/#/kezdolap" }
+			: { title: "Még nyitva van a műszakod", body: `Nyomd meg a Műszak befejezése gombot. Túlórát legfeljebb ${MAX_OVERTIME} percet számolunk.`, url: "/#/kezdolap" });
 	}
 	return sent;
 }
