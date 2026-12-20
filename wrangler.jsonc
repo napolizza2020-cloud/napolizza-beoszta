@@ -13,7 +13,7 @@
 		{ "binding": "DB", "database_name": "napolizza-db", "database_id": "390e0354-a1d2-4fbb-b056-982e15d8a93a" }
 	],
 	"observability": { "enabled": true },
-	"triggers": { "crons": ["0 7 * * *"] },
+	"triggers": { "crons": ["0 7 * * *", "*/5 * * * *"] },
 	"r2_buckets": [
 		{ "binding": "FILES", "bucket_name": "napolizza-anyagok" }
 	]
