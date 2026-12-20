@@ -244,6 +244,43 @@ async function readOpening(db) {
 function isOpen(rows, day) {
 	return rows.findLast((candidate) => candidate.from_day <= day)?.days[weekday(day)] !== "0";
 }
+// Nyitvatartási idő (naponként nyitás–zárás) és a délutános műszak ideje, az admin állítja be.
+/** Ha még nincs beállítva: sze-cs 13-21, p-szo 10-21, v 10-20; délutános 17-21. */
+var DEFAULT_HOURS = {
+	from: "2000-01-01",
+	hours: [null, null, ["13:00", "21:00"], ["13:00", "21:00"], ["10:00", "21:00"], ["10:00", "21:00"], ["10:00", "20:00"]],
+	delutanos: ["17:00", "21:00"]
+};
+async function readOpeningHours(db) {
+	const { results } = await db.prepare("SELECT * FROM opening_hours ORDER BY from_day").all();
+	return [DEFAULT_HOURS, ...results.map((row) => ({
+		from: row.from_day,
+		hours: JSON.parse(row.hours),
+		delutanos: JSON.parse(row.delutanos)
+	}))];
+}
+function hoursOn(rows, day) {
+	return rows.findLast((row) => row.from <= day) ?? DEFAULT_HOURS;
+}
+function minutes(time) {
+	const [h, m] = time.split(":").map(Number);
+	return h * 60 + m;
+}
+/** Két időpont között eltelt órák, pl. 13:00–21:00 = 8. */
+function spanHours([from, to]) {
+	return Math.round((minutes(to) - minutes(from)) / 15) / 4;
+}
+/** 17:00–21:00 → "17–21", 17:30–21:00 → "17:30–21". */
+function timeLabel([from, to]) {
+	const short = (time) => time.endsWith(":00") ? String(Number(time.slice(0, 2))) : time.replace(/^0/, "");
+	return `${short(from)}–${short(to)}`;
+}
+function parseSpan(value, label) {
+	const ok = Array.isArray(value) && value.length === 2 && value.every((time) => typeof time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(time));
+	if (!ok) return fail(`${label}: adj meg nyitási és zárási időt.`);
+	if (minutes(value[1]) <= minutes(value[0])) return fail(`${label}: a vége legyen később, mint a kezdete.`);
+	return [value[0], value[1]];
+}
 // src/availability.ts
 function parseMonth$2(value) {
 	return isMonth(value) ? value : fail("Nincs ilyen hónap.", 404);
@@ -736,6 +773,18 @@ var opening = new Hono().put("/", async (c) => {
 			 WHERE day IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(closing))
 	]);
 	return c.json({ ok: true });
+}).put("/hours", async (c) => {
+	const { from, hours, delutanos } = await readBody(c);
+	if (typeof from !== "string" || !isDay(from) || from < today()) return fail("A változás legkorábban a mai naptól lehet érvényes.");
+	if (!Array.isArray(hours) || hours.length !== 7) return fail("Hibás kérés.");
+	const names = ["Hétfő", "Kedd", "Szerda", "Csütörtök", "Péntek", "Szombat", "Vasárnap"];
+	const days = hours.map((span, index) => span === null ? null : parseSpan(span, names[index]));
+	const afternoon = parseSpan(delutanos, "Délutános műszak");
+	await c.env.DB.batch([
+		c.env.DB.prepare("DELETE FROM opening_hours WHERE from_day >= ?").bind(from),
+		c.env.DB.prepare("INSERT INTO opening_hours (from_day, hours, delutanos) VALUES (?, ?, ?)").bind(from, JSON.stringify(days), JSON.stringify(afternoon))
+	]);
+	return c.json({ ok: true });
 });
 // src/lib/pay.ts
 var NO_CHANGE = {
@@ -744,19 +793,18 @@ var NO_CHANGE = {
 	adjustment: 0,
 	note: ""
 };
-var DELUTANOS_HOURS = 4;
-/** Órabéreseknek a nyitvatartás szerinti óraszám (hétfőtől vasárnapig): sze-cs 13-21, p-szo 10-21, v 10-20. */
-var WEEKDAY_HOURS = [null, null, 8, 8, 11, 11, 10];
-function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false) {
+/** times: az adott napra érvényes nyitvatartási idő és délutános idő (lásd hoursOn). */
+function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false, times = DEFAULT_HOURS) {
 	const worked = kind !== null && !change.absent;
 	if (afternoon && kind !== null) {
-		const paidHours = worked ? change.hours ?? DELUTANOS_HOURS : 0;
+		const paidHours = worked ? change.hours ?? spanHours(times.delutanos) : 0;
 		const perHour = rates.payType === "daily" ? (rates.shortHours > 0 ? rates.shortDayRate / rates.shortHours : 0) : rates.hourlyRate;
 		return {
 			...change,
 			day,
 			kind,
 			afternoon: true,
+			afternoonTime: timeLabel(times.delutanos),
 			paidHours,
 			amount: Math.round(paidHours * perHour) + change.adjustment
 		};
@@ -771,7 +819,8 @@ function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false) {
 			amount: (worked ? rate : 0) + change.adjustment
 		};
 	}
-	const usual = WEEKDAY_HOURS[weekday(day)] ?? (kind === "long" ? rates.longHours : rates.shortHours);
+	const open = times.hours[weekday(day)];
+	const usual = (open ? spanHours(open) : null) ?? (kind === "long" ? rates.longHours : rates.shortHours);
 	const paidHours = worked ? change.hours ?? usual : 0;
 	return {
 		...change,
@@ -785,10 +834,10 @@ function sum(values) {
 	return values.reduce((total, value) => total + value, 0);
 }
 /** Egy ember havi keresete a jóváhagyott napjaiból és a rögzített módosításokból. */
-function monthPay(rates, days, changes, today) {
+function monthPay(rates, days, changes, today, openingHours = [DEFAULT_HOURS]) {
 	const lines = [.../* @__PURE__ */ new Set([...days.keys(), ...changes.keys()])].toSorted().flatMap((day) => {
 		const work = days.get(day);
-		const line = payLine(day, work?.kind ?? null, rates, changes.get(day), work?.afternoon === true);
+		const line = payLine(day, work?.kind ?? null, rates, changes.get(day), work?.afternoon === true, hoursOn(openingHours, day));
 		return line.kind !== null || line.adjustment !== 0 ? [line] : [];
 	});
 	const count = (kind) => lines.filter((line) => line.kind === kind && !line.absent && !line.afternoon).length;
@@ -847,13 +896,14 @@ async function readPay(db, month, users, only) {
 	const read = async (sql, column) => {
 		return (await (only ? db.prepare(`${sql} AND ${column} = ?2`).bind(month, only) : db.prepare(sql).bind(month)).all()).results;
 	};
-	const [hours, approvedAt, work, changes, rates] = await Promise.all([
+	const [hours, approvedAt, work, changes, rates, openingHours] = await Promise.all([
 		readHours(db),
 		db.prepare("SELECT month FROM approved_months WHERE month = ?").bind(month).first(),
 		read(`SELECT a.user_id, a.day, d.kind, a.job FROM approved_assignments a
 			 JOIN approved_days d ON d.day = a.day WHERE a.day ${IN_MONTH$1}`, "a.user_id"),
 		read(`SELECT * FROM work_changes WHERE day ${IN_MONTH$1}`, "user_id"),
-		read("SELECT * FROM month_rates WHERE month = ?1", "user_id")
+		read("SELECT * FROM month_rates WHERE month = ?1", "user_id"),
+		readOpeningHours(db)
 	]);
 	const now = today();
 	return {
@@ -883,7 +933,7 @@ async function readPay(db, month, users, only) {
 				name: user.name,
 				archived: user.archived_at !== null,
 				ratesDiffer: JSON.stringify(used) !== JSON.stringify(current),
-				pay: monthPay(used, days, own, now)
+				pay: monthPay(used, days, own, now, openingHours)
 			};
 		})
 	};
@@ -1095,7 +1145,7 @@ function isKind(value) {
 function defaultKind(day) {
 	return weekday(day) >= 4 ? "long" : "short";
 }
-/** Délutános (17-21) pizzaiolo hely: alapból pénteken egy. */
+/** Délutános pizzaiolo hely (ideje a beállításokban): alapból pénteken egy. */
 function defaultDelutanos(day) {
 	return weekday(day) === 4 ? 1 : 0;
 }
@@ -1130,7 +1180,7 @@ function groupByDay(rows) {
 }
 var signature = (rows) => rows.map((row) => `${row.day} ${row.user_id} ${row.job}`).toSorted().join("\n");
 async function readDraft(db, month, me) {
-	const [staffing, opening] = await Promise.all([readStaffing(db), readOpening(db)]);
+	const [staffing, opening, openingHours] = await Promise.all([readStaffing(db), readOpening(db), readOpeningHours(db)]);
 	const now = today();
 	const inMonth = async (sql) => (await db.prepare(sql).bind(month).all()).results;
 	const [overrides, draft, approved, approvedDays, marks] = await Promise.all([
@@ -1172,6 +1222,7 @@ async function readDraft(db, month, me) {
 			from: row.from_day,
 			days: Array.from(row.days, (day) => day === "1")
 		})),
+		openingHours: openingHours.filter((_, index) => (openingHours[index + 1]?.from ?? "9999") > now),
 		people: users.filter((user) => inDraft.has(user.id) || user.archived_at === null && (user.role === "employee" || user.is_pizzaiolo + user.is_pultos > 0)).map((user) => ({
 			id: user.id,
 			name: user.name,
@@ -1549,12 +1600,14 @@ app.route("/api", api);
 
 /** Délutános műszak a felületen: a lefordított felület javítása kiszolgáláskor (nincs meg a forrása). */
 var FRONT_FILE = "/assets/index-COghpdJm.js";
-var FRONT_PATCHES = [["var rn=[`pizzaiolo`,`pultos`],", "var rn=[`pizzaiolo`,`pultos`,`délutános`],"], ["on=(e,t)=>t===`pizzaiolo`?e.needPizzaiolo:e.needPultos,", "on=(e,t)=>t===`pizzaiolo`?e.needPizzaiolo:t===`délutános`?e.needDelutanos??0:e.needPultos,"], ["sn=(e,t)=>e===`pizzaiolo`?{needPizzaiolo:t}:{needPultos:t},", "sn=(e,t)=>e===`pizzaiolo`?{needPizzaiolo:t}:e===`délutános`?{needDelutanos:t}:{needPultos:t},"], ["rn.map(r=>W(ln,{label:r,value:on(t[e],r)", "rn.slice(0,2).map(r=>W(ln,{label:r,value:on(t[e],r)"], ["r=o===`pizzaiolo`?e.isPizzaiolo:e.isPultos;", "r=o===`pultos`?e.isPultos:e.isPizzaiolo;"], ["if(e.absent)return`nem dolgozott`;let t=e.kind===`long`", "if(e.absent)return`nem dolgozott`;if(e.afternoon)return`délutános (17–21), ${Vt(e.paidHours??0)}`;let t=e.kind===`long`"], ["[`${e.shortDays} rövid nap × ${G(t.shortDayRate)}`,e.shortDays*t.shortDayRate]]:", "[`${e.shortDays} rövid nap × ${G(t.shortDayRate)}`,e.shortDays*t.shortDayRate],...(e.afternoonDays>0?[[`${e.afternoonDays} délutános`,e.afternoonPay]]:[])]:"], ["function Qt(e){let t=`${e.longDays} hosszú, ${e.shortDays} rövid nap`;", "function Qt(e){let t=`${e.longDays} hosszú, ${e.shortDays} rövid nap${e.afternoonDays>0?`, ${e.afternoonDays} délutános`:``}`;"]];
+var FRONT_PATCHES = [["var rn=[`pizzaiolo`,`pultos`],", "var rn=[`pizzaiolo`,`pultos`,`délutános`],"], ["on=(e,t)=>t===`pizzaiolo`?e.needPizzaiolo:e.needPultos,", "on=(e,t)=>t===`pizzaiolo`?e.needPizzaiolo:t===`délutános`?e.needDelutanos??0:e.needPultos,"], ["sn=(e,t)=>e===`pizzaiolo`?{needPizzaiolo:t}:{needPultos:t},", "sn=(e,t)=>e===`pizzaiolo`?{needPizzaiolo:t}:e===`délutános`?{needDelutanos:t}:{needPultos:t},"], ["rn.map(r=>W(ln,{label:r,value:on(t[e],r)", "rn.slice(0,2).map(r=>W(ln,{label:r,value:on(t[e],r)"], ["r=o===`pizzaiolo`?e.isPizzaiolo:e.isPultos;", "r=o===`pultos`?e.isPultos:e.isPizzaiolo;"], ["if(e.absent)return`nem dolgozott`;let t=e.kind===`long`", "if(e.absent)return`nem dolgozott`;if(e.afternoon)return`délutános (${e.afternoonTime??`17–21`}), ${Vt(e.paidHours??0)}`;let t=e.kind===`long`"], ["[`${e.shortDays} rövid nap × ${G(t.shortDayRate)}`,e.shortDays*t.shortDayRate]]:", "[`${e.shortDays} rövid nap × ${G(t.shortDayRate)}`,e.shortDays*t.shortDayRate],...(e.afternoonDays>0?[[`${e.afternoonDays} délutános`,e.afternoonPay]]:[])]:"], ["function Qt(e){let t=`${e.longDays} hosszú, ${e.shortDays} rövid nap`;", "function Qt(e){let t=`${e.longDays} hosszú, ${e.shortDays} rövid nap${e.afternoonDays>0?`, ${e.afternoonDays} délutános`:``}`;"]];
 var FRONT_PATCHES_2 = [["var ct={yes:`dolgoznék`,no:`nem tudok`},lt={yes:`dolgozna`,no:`nem tud`};", "var ct={yes:`dolgoznék`,afternoon:`pénteken csak délután (17–21)`,no:`nem tudok`},lt={yes:`dolgozna`,afternoon:`csak délután`,no:`nem tud`};"], ["function dt(e){return e===void 0?`yes`:e===`yes`?`no`:null}", "function dt(e,d){return e===void 0?`yes`:e===`yes`?(d&&B(d)===4?`afternoon`:`no`):e===`afternoon`?`no`:null}"], ["W(`li`,{children:[W(`span`,{class:`mark mark-no`}),` `,e.no]}),", "W(`li`,{children:[W(`span`,{class:`mark mark-afternoon`}),` `,e.afternoon]}),W(`li`,{children:[W(`span`,{class:`mark mark-no`}),` `,e.no]}),"], ["u({[e]:dt(i)})", "u({[e]:dt(i,e)})"], ["d(e.id,t,dt(n))", "d(e.id,t,dt(n,t))"], ["egyszer, ha dolgoznál, kétszer, ha nem tudsz.", "egyszer, ha dolgoznál, kétszer, ha nem tudsz. Pénteken kétszer: csak délután (17–21), háromszor: nem tudsz."], ["class:r===`yes`||n.owner?`pick-note`", "class:r===`yes`||n.owner||r===`afternoon`&&o===`délutános`?`pick-note`"], ["{yes:`dolgozna`,no:`nem tud`}[r]", "{yes:`dolgozna`,afternoon:`csak délután`,no:`nem tud`}[r]"], ["return!r?.owner&&r?.days[t.day]!==`yes`}", "return!r?.owner&&r?.days[t.day]!==`yes`&&!(r?.days[t.day]===`afternoon`&&e.job===`délutános`)}"]];
 /** Adminnál a Teendők a Kereset helyén. */
 var FRONT_PATCHES_3 = [["{id:`kereset`,label:`Kereset`},{id:`keszlet`,label:`Készlet`},{id:`teendok`,label:`Teendők`},{id:`oktatas`,label:`Oktatás`},{id:`csapat`,label:`Csapat`}","{id:`teendok`,label:`Teendők`},{id:`keszlet`,label:`Készlet`},{id:`kereset`,label:`Kereset`},{id:`oktatas`,label:`Oktatás`},{id:`csapat`,label:`Csapat`}"]];
+/** Nyitvatartási idő és délutános idő beállítása a Beosztás oldalon (admin). */
+var FRONT_PATCHES_IDO = [["W(nn,{opening:n.opening,onSaved:()=>void o()},JSON.stringify(n.opening)),", "W(nn,{opening:n.opening,onSaved:()=>void o()},JSON.stringify(n.opening)),n.openingHours&&W(NzIdo,{hours:n.openingHours,onSaved:()=>void o()},JSON.stringify(n.openingHours)),"], ["var Wn=document.querySelector(`#app`);", "function NzIdoSum(e){let t=[];e.hours.forEach((n,r)=>{if(n)t.push(`${et[r]} ${NzIdoLabel(n)}`)});return`${t.join(`, `)||`nincs megadva`}; délutános ${NzIdoLabel(e.delutanos)}`}function NzIdoLabel(e){let t=e=>e.endsWith(`:00`)?String(Number(e.slice(0,2))):e.replace(/^0/,``);return`${t(e[0])}–${t(e[1])}`}function NzIdo(e){let[t,...n]=e.hours,l0=e.hours.at(-1),[r,i]=F(l0.hours.map(e=>e?[...e]:[``,``])),[d,f]=F([...l0.delutanos]),[a,o]=F(R()),{busy:s,error:c,run:l}=q(),u=n.some(e=>e.from>=a),p=(e,t,n)=>W(`input`,{type:`time`,step:900,value:e,\"aria-label\":t,onInput:e=>n(e.currentTarget.value)});return W(`details`,{children:[W(`summary`,{children:[`Nyitvatartási idő: `,NzIdoSum(t),n.map(e=>W(`span`,{class:`later`,children:[at(e.from),` naptól `,NzIdoSum(e)]},e.from))]}),W(`form`,{onSubmit:e=>e.preventDefault(),children:[W(`fieldset`,{children:[W(`legend`,{children:`Mikor nyitsz és zársz?`}),W(`p`,{class:`hint`,children:`Az órabéreseknek ennyi órát számol a program. Zárt napnál hagyd üresen.`}),$e.map((e,t)=>W(`div`,{class:`nz-time`,children:[W(`span`,{children:e}),p(r[t][0],`${e}: nyitás`,e=>i(r.with(t,[e,r[t][1]]))),`–`,p(r[t][1],`${e}: zárás`,e=>i(r.with(t,[r[t][0],e])))]},e))]}),W(`fieldset`,{children:[W(`legend`,{children:`Délutános műszak (pénteken)`}),W(`div`,{class:`nz-time`,children:[W(`span`,{children:`kezdés–vége`}),p(d[0],`Délutános kezdete`,e=>f([e,d[1]])),`–`,p(d[1],`Délutános vége`,e=>f([d[0],e]))]})]}),W(J,{label:`Mikortól érvényes`,hint:`Az előtte lévő napok nem változnak.`,children:W(`input`,{type:`date`,value:a,min:R(),onInput:e=>o(e.currentTarget.value),required:!0})}),W(K,{text:c}),W(Y,{label:`Nyitvatartási idő mentése`,primary:!0,disabled:s||!a,ask:u,title:`Felülírod a későbbi változást?`,text:`Már be van állítva egy változás erre a napra vagy későbbre. Mentés után az már nem lesz érvényes.`,onConfirm:()=>void l(async()=>{await H(`/admin/opening/hours`,{method:`PUT`,body:{from:a,hours:r.map(e=>e[0]||e[1]?e:null),delutanos:d}}),e.onSaved()})})]})]})}var Wn=document.querySelector(`#app`);"]];
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
-var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}";
+var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
@@ -1569,7 +1622,9 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO]) body = body.replace(from, () => to);
+	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
+	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");

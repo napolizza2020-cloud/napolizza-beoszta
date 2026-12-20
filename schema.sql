@@ -191,3 +191,11 @@ CREATE TABLE availability (
 	status TEXT NOT NULL CHECK (status IN ('yes', 'no', 'afternoon')),
 	PRIMARY KEY (user_id, day)
 );
+
+-- Nyitvatartási idő naponként (JSON: 7 elem, hétfőtől, [nyitás, zárás] vagy null)
+-- és a délutános műszak ideje (JSON: [kezdés, vége]), from_day naptól érvényes.
+CREATE TABLE opening_hours (
+	from_day TEXT PRIMARY KEY,
+	hours TEXT NOT NULL,
+	delutanos TEXT NOT NULL
+);
