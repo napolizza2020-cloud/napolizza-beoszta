@@ -1135,13 +1135,29 @@ function toRates(row) {
 		shortHours: row.short_hours
 	};
 }
+/** Kifizetések: mikor mennyit adott ki a tulajdonos egy embernek, melyik hónap keresetéből. */
+var PAYOUT_SCHEMA = `CREATE TABLE IF NOT EXISTS payouts (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users (id),
+	month TEXT NOT NULL,
+	day TEXT NOT NULL,
+	amount INTEGER NOT NULL CHECK (amount > 0),
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+)`;
+var payoutTableReady = false;
+async function ensurePayoutTable(db) {
+	if (payoutTableReady) return;
+	await db.batch([db.prepare(PAYOUT_SCHEMA), db.prepare("CREATE INDEX IF NOT EXISTS payouts_month ON payouts (month, user_id)")]);
+	payoutTableReady = true;
+}
 /** Egy hónap összes bérszámítási adata; "only" megadásakor kizárólag azé az egy emberé. */
 async function readPay(db, month, users, only) {
 	const read = async (sql, column) => {
 		return (await (only ? db.prepare(`${sql} AND ${column} = ?2`).bind(month, only) : db.prepare(sql).bind(month)).all()).results;
 	};
-	await ensureClockTables(db);
-	const [hours, approvedAt, work, changes, rates, openingHours, clockRows] = await Promise.all([
+	await Promise.all([ensureClockTables(db), ensurePayoutTable(db)]);
+	const [hours, approvedAt, work, changes, rates, openingHours, clockRows, payoutRows] = await Promise.all([
 		readHours(db),
 		db.prepare("SELECT month FROM approved_months WHERE month = ?").bind(month).first(),
 		read(`SELECT a.user_id, a.day, d.kind, a.job FROM approved_assignments a
@@ -1149,7 +1165,8 @@ async function readPay(db, month, users, only) {
 		read(`SELECT * FROM work_changes WHERE day ${IN_MONTH$1}`, "user_id"),
 		read("SELECT * FROM month_rates WHERE month = ?1", "user_id"),
 		readOpeningHours(db),
-		read(`SELECT * FROM shift_clock WHERE day ${IN_MONTH$1}`, "user_id")
+		read(`SELECT * FROM shift_clock WHERE day ${IN_MONTH$1}`, "user_id"),
+		read("SELECT id, user_id, day, amount, note FROM payouts WHERE month = ?1", "user_id")
 	]);
 	const now = today();
 	return {
@@ -1175,12 +1192,20 @@ async function readPay(db, month, users, only) {
 				note: row.note
 			}]));
 			const clocks = new Map(clockRows.filter((row) => row.user_id === user.id).map((row) => [row.day, clockFacts(row)]));
+			const payouts = payoutRows.filter((row) => row.user_id === user.id).map((row) => ({
+				id: row.id,
+				day: row.day,
+				amount: row.amount,
+				note: row.note
+			})).toSorted((a, b) => a.day.localeCompare(b.day) || a.id.localeCompare(b.id));
 			return {
 				id: user.id,
 				name: user.name,
 				archived: user.archived_at !== null,
 				ratesDiffer: JSON.stringify(used) !== JSON.stringify(current),
-				pay: monthPay(used, days, own, now, openingHours, clocks)
+				pay: monthPay(used, days, own, now, openingHours, clocks),
+				payouts,
+				paid: sum(payouts.map((row) => row.amount))
 			};
 		})
 	};
@@ -1191,7 +1216,7 @@ async function readTeam(db, month) {
 	const team = await readPay(db, month, users);
 	return {
 		...team,
-		people: team.people.filter((person) => !person.archived || person.pay.lines.length > 0).toSorted((a, b) => collator.compare(a.name, b.name))
+		people: team.people.filter((person) => !person.archived || person.pay.lines.length > 0 || person.payouts.length > 0).toSorted((a, b) => collator.compare(a.name, b.name))
 	};
 }
 /** Kizárólag a bejelentkezett alkalmazott saját keresete. */
@@ -1231,9 +1256,11 @@ var teamPay = new Hono().put("/hours", async (c) => {
 			"Korai távozás (perc, nincs levonva)",
 			"Pótlék és levonás (Ft)",
 			"Összesen bruttó (Ft)",
+			"Kifizetve (Ft)",
+			"Még jár (Ft)",
 			"Megjegyzések"
 		],
-		...people.map(({ name, pay }) => [
+		...people.map(({ name, pay, paid }) => [
 			month,
 			name,
 			pay.rates.payType === "daily" ? "napibéres" : "órabéres",
@@ -1248,6 +1275,8 @@ var teamPay = new Hono().put("/hours", async (c) => {
 			pay.earlyMinutes,
 			pay.adjustments,
 			pay.total,
+			paid,
+			pay.total - paid,
 			pay.lines.filter((line) => line.note).map((line) => `${line.day}: ${line.note}`).join(" | ")
 		]),
 		["Tájékoztató jellegű kimutatás, nem hivatalos bérszámfejtés."]
@@ -1283,6 +1312,27 @@ var teamPay = new Hono().put("/hours", async (c) => {
 					 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, day) DO UPDATE SET
 						absent = excluded.absent, hours = excluded.hours,
 						adjustment = excluded.adjustment, note = excluded.note`).bind(user.id, day, Number(absent), hours, adjustment, note).run() : c.env.DB.prepare("DELETE FROM work_changes WHERE user_id = ? AND day = ?").bind(user.id, day).run());
+	return c.json(await readTeam(c.env.DB, month));
+});
+// Kifizetések rögzítése (a teamPay után, ugyanazon az útvonalon).
+var MAX_PAYOUT = 5e6;
+teamPay.post("/:month/:id/payouts", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
+	const body = await readBody(c);
+	const { day, amount } = body;
+	const note = text(body, "note").trim();
+	if (typeof day !== "string" || !isDay(day)) return fail("Add meg, melyik napon fizetted ki.");
+	if (typeof amount !== "number" || !Number.isInteger(amount) || amount <= 0 || amount > MAX_PAYOUT) return fail("Az összeg 1 és 5 000 000 Ft közötti egész szám legyen.");
+	if (note.length > 200) return fail("A megjegyzés legfeljebb 200 karakter lehet.");
+	await ensurePayoutTable(c.env.DB);
+	await c.env.DB.prepare("INSERT INTO payouts (id, user_id, month, day, amount, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), id, month, day, amount, note, Date.now()).run();
+	return c.json(await readTeam(c.env.DB, month));
+}).post("/:month/:id/payouts/:pid/delete", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
+	await ensurePayoutTable(c.env.DB);
+	await c.env.DB.prepare("DELETE FROM payouts WHERE id = ? AND user_id = ? AND month = ?").bind(c.req.param("pid"), id, month).run();
 	return c.json(await readTeam(c.env.DB, month));
 });
 // src/lib/levels.ts
@@ -2787,12 +2837,15 @@ var FRONT_PATCHES_SZINT = [["[f,p]=F(t?.payType??`daily`)", "[f,p]=F(t?.payType?
 var CSS_SZINT = ".np-szint{display:inline-block;margin-left:.25rem;padding:0 .4rem;border-radius:999px;font-size:.75rem;font-weight:700;line-height:1.5;vertical-align:middle;border:1px solid currentColor}.np-szint-1{color:#7a4b00;background:#fde9c4}.np-szint-2{color:#1f5a8a;background:#e2eef8}.np-szint-3{color:#2f6b2f;background:#e3f1df}";
 var FRONT_PATCHES_SZEP = [["let gombok=adm?[[`beosztas`,`Beosztás`],[`csere`,`Csere`],[`nyitas`,`Nyitás`],[`teendok`,`Teendők`],[`kereset`,`Kereset`],[`csapat`,`Csapat`]]:[[`teendok`,`Teendők`],[`nyitas`,`Nyitás`],[`beosztas`,`Beosztás`],[`csere`,`Csere`],[`kereset`,`Kereset`],[`mikor`,`Mikor dolgoznál?`]];", "let npNyHiany=adm?t.open&&t.team.length>0&&!t.nyitas:!!t.mine&&!mySickToday&&!t.nyitas,gombok=[[`teendok`,`Teendők`,t.todo?`Ma ${t.todo.done} / ${t.todo.total} kész`:`Napi feladatok`,!1],[`nyitas`,`Nyitás`,t.nyitas?`Ma beküldve`:npNyHiany?`Még nincs beküldve`:`Tészta és fotó`,npNyHiany]],gyors=W(`div`,{class:`kezdo-gombok`,role:`group`,\"aria-label\":`Gyors elérés`,children:gombok.map(([id,l,al,fig])=>W(`a`,{class:`kezdo-gomb kezdo-gomb-${id}${fig?` kezdo-gomb-figyel`:``}`,href:`#/${id}`,children:[W(`span`,{class:`kezdo-gomb-ikon`,\"aria-hidden\":`true`}),W(`span`,{class:`kezdo-gomb-cim`,children:l}),W(`span`,{class:`kezdo-gomb-al`,children:al})]},id))});"], [",W(`nav`,{class:`kezdo-gombok`,\"aria-label\":`Gyors elérés`,children:gombok.map(([id,l])=>W(`a`,{class:`button outline`,href:`#/${id}`,children:l},id))})]})}", "]})}"], ["),mai,adm&&W(NpHelyBeall", "),mai,gyors,adm&&W(NpHelyBeall"], ["t.mine&&!mySickToday&&!t.nyitas&&teendo.push(W(`li`,{children:W(`a`,{href:`#/nyitas`,children:`A mai nyitás (tészta, fotó) még nincs beküldve`})},`nyitas`));t.mine&&t.todo&&teendo.push(W(`li`,{children:W(`a`,{href:`#/teendok`,children:`Mai teendők: ${t.todo.done} / ${t.todo.total} kész`})},`teendok`));", ""], ["t.open&&t.team.length>0&&!t.nyitas&&teendo.push(W(`li`,{children:W(`a`,{href:`#/nyitas`,children:`A mai nyitás (tészta, fotó) még nincs beküldve`})},`nyitas`))", ""]];
 var CSS_SZEP = ":root{--lap:#f3f7f0;--halvany:#e6efe0;--kerek:14px}.shell header{display:flex;align-items:center;gap:.625rem}.shell header .wordmark{display:inline-flex;align-items:center;gap:.625rem}.shell header .wordmark:before{content:\"\";width:2.25rem;height:2.25rem;flex:none;border-radius:50%;background:#fff url(/ikon-192.png) center/cover;box-shadow:0 0 0 2px #ffffff99}.shell header nav{gap:.25rem;padding:.375rem .375rem max(.375rem,env(safe-area-inset-bottom));border-top:1px solid var(--vonal);box-shadow:0 -6px 18px #22331b14}.shell header nav>a,.shell header nav>.more{position:relative;flex:1 1 0;min-width:0;flex-direction:column;gap:.1875rem;min-height:3.5rem;padding:.25rem .125rem;border:0;border-radius:12px;color:var(--szurke);font-size:.75rem;font-weight:600;line-height:1.15;white-space:normal;text-align:center;transition:background-color .15s}.shell header nav>a[aria-current],.shell header nav>.more-current,.shell header nav>.more[aria-expanded=true]{color:var(--melyzold);background:var(--halvany);font-weight:700}.shell header nav a:before,.shell header nav .more:before,.kezdo-gomb-ikon:before{content:\"\";width:1.5rem;height:1.5rem;flex:none;background:currentColor;-webkit-mask:var(--ikon) center/contain no-repeat;mask:var(--ikon) center/contain no-repeat}.shell header nav .badge{position:absolute;top:.125rem;left:calc(50% + .5rem);padding:0 .3rem;font-size:.6875rem;line-height:1.35}.shell header nav .extra-open{bottom:calc(100% + .5rem);right:.5rem;min-width:15rem;padding:.375rem;gap:.125rem;border:1px solid var(--vonal);border-radius:18px;box-shadow:0 12px 32px #22331b2e}.shell header nav .extra a{flex-direction:row;justify-content:flex-start;gap:.875rem;min-height:3.25rem;padding:0 .875rem;border:0;border-radius:12px;color:var(--tinta);font-size:1.0625rem;font-weight:500}.shell header nav .extra a[aria-current]{background:var(--halvany);color:var(--melyzold);font-weight:700}.shell header nav .extra a:before{color:var(--melyzold)}[href=\"#/kezdolap\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z'/></svg>\")}[href=\"#/beosztas\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='16' rx='2'/><path d='M3 10h18M8 3v4M16 3v4M7.5 14h2M11 14h2M14.5 14h2M7.5 17.5h2M11 17.5h2'/></svg>\")}[href=\"#/mikor\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='16' rx='2'/><path d='M3 10h18M8 3v4M16 3v4M9 15.5l2 2 4-4'/></svg>\")}[href=\"#/teendok\"],.kezdo-gomb-teendok{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3.5 6l1.75 1.75L8.5 4.5M3.5 12.5l1.75 1.75L8.5 11M3.5 19l1.75 1.75L8.5 17.5M12 6h8.5M12 12.5h8.5M12 19h8.5'/></svg>\")}[href=\"#/nyitas\"],.kezdo-gomb-nyitas{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><g transform='rotate(-35 12 12)'><path d='M12 22 4.3 8.2M12 22l7.7-13.8'/><path d='M3.2 6.3a16 16 0 0 1 17.6 0l-1.1 1.9a13.5 13.5 0 0 0-15.4 0z'/><circle cx='10' cy='12' r='1.2'/><circle cx='14' cy='13.5' r='1.2'/><circle cx='12' cy='17.5' r='1.2'/></g></svg>\")}[href=\"#/csere\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M7 3.5 3 7.5l4 4M3 7.5h14M17 12.5l4 4-4 4M21 16.5H7'/></svg>\")}[href=\"#/kereset\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='2' y='6' width='20' height='12' rx='2'/><circle cx='12' cy='12' r='2.5'/><path d='M6 12h.01M18 12h.01'/></svg>\")}[href=\"#/keszlet\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 7.5 12 3l9 4.5v9L12 21l-9-4.5z'/><path d='M3 7.5l9 4.5 9-4.5M12 12v9'/></svg>\")}[href=\"#/oktatas\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='9'/><path d='M12 3v9l6.4 6.4M12 12l-8.6 2.6'/><circle cx='8.5' cy='8.5' r='.8'/><circle cx='15.5' cy='9' r='.8'/><circle cx='9.5' cy='17' r='.8'/></svg>\")}[href=\"#/csapat\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='9' cy='8' r='3.5'/><path d='M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.3c2.1.7 3.5 2.8 3.5 5.7'/></svg>\")}[href=\"#/profil\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='8' r='4'/><path d='M4 21c0-4.2 3.6-7 8-7s8 2.8 8 7'/></svg>\")}.shell header nav .more{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'><path d='M4 7h16M4 12h16M4 17h16'/></svg>\")}.button{border-radius:12px;transition:transform .1s,background-color .15s}.button:active:not(:disabled){transform:scale(.98)}input:not([type=checkbox],[type=radio]),select,textarea{border-radius:12px}.notice,.message{border-radius:12px}.month-nav a{border-radius:12px}dialog{border-radius:18px}.kezdo-dolgozol{position:relative;overflow:hidden;gap:.625rem;padding:1.25rem 1.25rem 1.375rem;border:0;border-radius:20px;color:#fff;background:var(--melyzold)}.kezdo-dolgozol:before{content:\"\";position:absolute;inset:-10px -30px auto auto;width:150px;height:150px;background:url(/minta.svg) 0 0/120px;opacity:.35;pointer-events:none}.kezdo-dolgozol>*{position:relative}.kezdo-dolgozol h2{font-size:1.125rem;color:#d9e8cf}.kezdo-dolgozol .kezdo-ido{font-size:2.125rem;line-height:1.1;color:#fff}.kezdo-dolgozol .hint{color:#d9e8cf}.kezdo-dolgozol a,.kezdo-dolgozol .button.quiet{color:#fff}.kezdo-dolgozol .button.primary{background:#fff;color:var(--melyzold);box-shadow:0 4px 14px #0000002e}.kezdo-dolgozol .button.primary:active{background:#eef4ea}.kezdo-dolgozol .notice{background:#ffffff1f;color:#fff}.kezdo-dolgozol .pay-keses{color:#ffc2b8}.kezdo-dolgozol .pay-tulora{color:#c9f0b8}.kezdo-dolgozol .job-pultos{background:#e6efe0}.kezdo-gombok{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}.kezdo-gomb{display:grid;align-content:start;gap:.125rem;min-height:7.25rem;padding:1rem;border-radius:18px;background:var(--lap);border:1px solid var(--vonal);color:var(--tinta);text-decoration:none;transition:transform .1s,background-color .15s}.kezdo-gomb:active{transform:scale(.98);background:var(--halvany)}.kezdo-gomb-ikon{position:relative;display:grid;place-items:center;width:2.75rem;height:2.75rem;margin-bottom:.5rem;border-radius:50%;background:var(--melyzold);color:#fff}.kezdo-gomb-figyel .kezdo-gomb-ikon:after{content:\"\";position:absolute;top:-1px;right:-1px;width:.75rem;height:.75rem;border-radius:50%;background:var(--paradicsom);box-shadow:0 0 0 2px var(--lap)}.kezdo-gomb-cim{font-family:Sansita,Asap Variable,sans-serif;font-size:1.3125rem;font-weight:700;line-height:1.15}.kezdo-gomb-al{color:var(--szurke);font-size:.875rem;line-height:1.3}.kezdo-gomb-figyel .kezdo-gomb-al{color:var(--paradicsom);font-weight:600}.kezdo-lista>li{border-radius:14px;padding:.75rem .875rem}.np-hely{border-radius:14px}@media (prefers-reduced-motion:reduce){.button,.kezdo-gomb,.shell header nav>a{transition:none}.button:active:not(:disabled),.kezdo-gomb:active{transform:none}}";
+/** Kereset: kifizetések rögzítése emberenként, kifizetve / még jár. */
+var FRONT_PATCHES_KIFIZ = [["var Wn=document.querySelector(`#app`);", "function NpFt(v){return Number(String(v).replace(/[\\s.]/g,``).replace(`Ft`,``))}\nfunction NpKifizetes(e){let{month:mo,person:pe,onSaved:sv}=e,{pay:py}=pe,base=`/admin/pay/${mo}/${pe.id}/payouts`,ma=R(),[d,sd]=F(ma),[a,sa]=F(``),[n,sn]=F(``),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),marad=py.total-pe.paid,most=mo===ma.slice(0,7)&&py.earned!==py.total,\nsor=(t,v,c)=>W(`div`,{class:c,children:[W(`dt`,{children:t}),W(`dd`,{children:v})]},t);\nreturn W(`section`,{class:`np-kifizetes`,children:[W(`h3`,{children:`Kifizetések`}),W(`dl`,{class:`facts`,children:[sor(`Kereset a hónapban (bruttó)`,G(py.total)),most&&sor(`Ebből eddig ledolgozva`,G(py.earned)),sor(`Kifizetve eddig`,G(pe.paid)),marad>=0?sor(`Még jár neki`,G(marad),`np-marad`):sor(`Többet kapott a keresetnél`,G(-marad),`np-marad np-tobb`),most&&py.earned-pe.paid>0&&sor(`Az eddig ledolgozott napok után még jár`,G(py.earned-pe.paid))]}),\npe.payouts.length>0&&W(`ul`,{class:`np-kifiz-lista`,children:pe.payouts.map(x=>W(`li`,{children:[W(`span`,{children:[W(`strong`,{children:G(x.amount)}),` · ${x.day.slice(0,4)}. ${X(x.day)}`,x.note&&W(`span`,{class:`hint`,children:` · ${x.note}`})]}),W(Y,{label:`Törlés`,disabled:b,ask:!0,title:`Törlöd ezt a kifizetést?`,text:`${G(x.amount)}, ${x.day.slice(0,4)}. ${X(x.day)}. Utána újra jár neki ez az összeg.`,onConfirm:()=>void run(async()=>{sok(``);sv(await H(`${base}/${x.id}/delete`,{method:`POST`}));sok(`Töröltem a kifizetést.`)})})]},x.id))}),\nW(`form`,{class:`np-kifiz-urlap`,onSubmit:x=>{x.preventDefault();let v=NpFt(a);run(async()=>{sok(``);if(!Number.isInteger(v)||v<=0)throw Error(`Írd be az összeget forintban, pl. 50000.`);sv(await H(base,{method:`POST`,body:{day:d,amount:v,note:n}}));sa(``);sn(``);sok(`Rögzítettem: ${G(v)}.`)})},children:[W(`p`,{class:`hint`,children:`Ha kifizettél neki valamennyit ennek a hónapnak a keresetéből, írd be ide, és levonjuk abból, ami még jár neki.`}),W(`div`,{class:`pair`,children:[W(J,{label:`Mikor fizetted ki?`,children:W(`input`,{type:`date`,value:d,required:!0,onInput:x=>sd(x.currentTarget.value)})}),W(J,{label:`Összeg (Ft)`,children:W(`input`,{type:`text`,inputMode:`numeric`,value:a,required:!0,placeholder:`pl. 50000`,onInput:x=>sa(x.currentTarget.value)})})]}),W(J,{label:`Megjegyzés (nem kötelező)`,children:W(`input`,{type:`text`,value:n,maxLength:200,placeholder:`pl. előleg, készpénz`,onInput:x=>sn(x.currentTarget.value)})}),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),W(`button`,{type:`submit`,class:`button primary`,disabled:b,children:b?`Mentés…`:`Kifizetés rögzítése`})]})]})}\nvar Wn=document.querySelector(`#app`);"], ["W(`div`,{class:`day-editor`,children:[W(qt,{pay:i}),", "W(`div`,{class:`day-editor`,children:[W(qt,{pay:i}),W(NpKifizetes,{month:t,person:n,onSaved:r}),"], ["children:[Qt(t.pay),t.archived&&`, archivált`]})", "children:[Qt(t.pay),t.archived&&`, archivált`]}),t.paid>0&&W(`span`,{class:`pay-note np-fej-kifiz`,children:[`kifizetve ${G(t.paid)}, `,W(`strong`,{children:t.pay.total-t.paid>=0?`még jár ${G(t.pay.total-t.paid)}`:`többet kapott ${G(t.paid-t.pay.total)}`})]})"], ["W(`p`,{class:`pay-sum`,children:[`Összesen (bruttó) `,W(`strong`,{children:G(s)})]}),", "W(`p`,{class:`pay-sum`,children:[`Összesen (bruttó) `,W(`strong`,{children:G(s)})]}),t.people.some(x=>x.paid>0)&&W(`p`,{class:`pay-sum`,children:[`Kifizetve `,W(`strong`,{children:G(t.people.reduce((a,x)=>a+x.paid,0))})]}),t.people.some(x=>x.paid>0)&&W(`p`,{class:`pay-sum`,children:[`Még jár `,W(`strong`,{children:G(t.people.reduce((a,x)=>a+Math.max(0,x.pay.total-x.paid),0))})]}),"]];
+var CSS_KIFIZ = ".np-kifizetes{display:grid;gap:.75rem;margin:.25rem 0 1rem;padding:.875rem;border:1px solid var(--vonal);border-radius:10px;background:#fff}.np-kifizetes h3{margin:0;font-size:1.0625rem}.np-kifizetes .facts{margin:0}.np-marad dt,.np-marad dd{color:#2f6b2f;font-weight:700;font-size:1.0625rem}.np-tobb dt,.np-tobb dd{color:var(--paradicsom)}.np-kifiz-lista{list-style:none;margin:0;padding:0;display:grid;gap:.375rem}.np-kifiz-lista>li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem;padding:.375rem 0;border-bottom:1px solid var(--vonal)}.np-kifiz-lista .button{width:auto;min-height:2.25rem;padding:.25rem .75rem}.np-kifiz-urlap{display:grid;gap:.75rem}.np-kifiz-urlap .button{width:auto;justify-self:start}.np-fej-kifiz strong{white-space:normal;color:#2f6b2f}.np-kifizetes .facts dd{white-space:nowrap}.np-kifiz-urlap .pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5rem,1fr));gap:.75rem}.np-kifiz-urlap input{min-width:0;width:100%;box-sizing:border-box}.np-kifiz-lista>li{flex-wrap:nowrap}";
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -2803,7 +2856,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);

@@ -264,3 +264,15 @@ CREATE TABLE IF NOT EXISTS clock_place (
 	radius INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
+
+-- Kifizetések (a worker magától is létrehozza).
+CREATE TABLE IF NOT EXISTS payouts (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users (id),
+	month TEXT NOT NULL,
+	day TEXT NOT NULL,
+	amount INTEGER NOT NULL CHECK (amount > 0),
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS payouts_month ON payouts (month, user_id);
