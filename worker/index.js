@@ -390,6 +390,58 @@ var teamAvailability = new Hono().get("/:month", async (c) => {
 	return c.json({ ok: true });
 });
 // src/checklists.ts
+// Teendőlisták időablaka: mikortól meddig kell megcsinálni (a zárós dolgokat ne jelezze nyitáskor).
+var TODO_TIME_SCHEMA = "CREATE TABLE IF NOT EXISTS checklist_times (list_id TEXT PRIMARY KEY, from_time TEXT, to_time TEXT)";
+var todoTimesReady = false;
+async function ensureTodoTimes(db) {
+	if (todoTimesReady) return;
+	await db.prepare(TODO_TIME_SCHEMA).run();
+	todoTimesReady = true;
+}
+async function readTodoTimes(db) {
+	await ensureTodoTimes(db);
+	const { results } = await db.prepare("SELECT list_id, from_time, to_time FROM checklist_times").all();
+	return new Map(results.map((row) => [row.list_id, { from: row.from_time, to: row.to_time }]));
+}
+/** A munkanap hajnali 4-kor vált, ezért az éjfél utáni időpontok a nap végére kerülnek. */
+function todoMinutes(hhmm) {
+	const [h, m] = hhmm.split(":").map(Number);
+	const value = h * 60 + m;
+	return value < 240 ? value + 1440 : value;
+}
+var budapestClock = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Budapest", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+function todoTimeLabel(hhmm) {
+	return hhmm.endsWith(":00") ? String(Number(hhmm.slice(0, 2))) : hhmm.replace(/^0/, "");
+}
+/** "kesobb": még nem kell; "most": most kell; "lejart": már meg kellett volna csinálni. */
+function todoPhase(time, day, now = /* @__PURE__ */ new Date()) {
+	const current = workDay(now);
+	if (day < current) return "lejart";
+	if (day > current) return "kesobb";
+	if (!time || !time.from && !time.to) return "most";
+	const minutes = todoMinutes(budapestClock.format(now));
+	if (time.from && minutes < todoMinutes(time.from)) return "kesobb";
+	if (time.to && minutes >= todoMinutes(time.to)) return "lejart";
+	return "most";
+}
+function parseTodoTime(body, key) {
+	const value = typeof body[key] === "string" ? body[key].trim() : "";
+	if (!value) return null;
+	if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) fail("Az időpontot így add meg: 18:30.");
+	return value;
+}
+/** Hány teendő vár még most (ami az időablaka szerint már esedékes). A dolgozónál csak ha ma dolgozik. */
+async function todoCount(db, user) {
+	const day = workDay();
+	if (user.role !== "admin" && !await db.prepare("SELECT 1 FROM approved_assignments WHERE day = ? AND user_id = ?").bind(day, user.id).first()) return 0;
+	const [{ listsOn }, times] = await Promise.all([readDays(db, day, day), readTodoTimes(db)]);
+	let count = 0;
+	for (const list of listsOn(day)) {
+		if (todoPhase(times.get(list.id), day) === "kesobb") continue;
+		count += list.items.filter((item) => item.tick === void 0).length;
+	}
+	return count;
+}
 var MAX_LISTS = 20;
 var MAX_ITEMS$1 = 40;
 var MAX_TEXT = 120;
@@ -436,14 +488,22 @@ var todayLists = new Hono().use(async (c, next) => {
 	await next();
 }).get("/", async (c) => {
 	const day = workDay();
-	const { isClosed, listsOn } = await readDays(c.env.DB, day, day);
 	const userId = c.get("user").id;
+	const [{ isClosed, listsOn }, times, works] = await Promise.all([
+		readDays(c.env.DB, day, day),
+		readTodoTimes(c.env.DB),
+		c.env.DB.prepare("SELECT 1 FROM approved_assignments WHERE day = ? AND user_id = ?").bind(day, userId).first()
+	]);
 	return c.json({
 		day,
 		closed: isClosed(day),
+		mine: Boolean(works),
 		lists: listsOn(day).map((list) => ({
 			id: list.id,
 			name: list.name,
+			from: times.get(list.id)?.from ?? null,
+			to: times.get(list.id)?.to ?? null,
+			phase: todoPhase(times.get(list.id), day),
 			items: list.items.map(({ row, tick }) => ({
 				id: row.id,
 				text: row.text,
@@ -478,15 +538,22 @@ function parseList(body) {
 	if (long) fail(`Egy tétel legfeljebb ${MAX_TEXT} karakter lehet. Túl hosszú: „${long.slice(0, 30)}…”`);
 	const twice = items.find((item, index) => items.indexOf(item) !== index);
 	if (twice) fail(`Ez a tétel kétszer szerepel: „${twice}”`);
+	const from = parseTodoTime(body, "from");
+	const to = parseTodoTime(body, "to");
+	if (from && to && todoMinutes(to) <= todoMinutes(from)) fail("A „meddig” időpont legyen később, mint a „mettől”.");
 	return {
 		name,
-		items
+		items,
+		from,
+		to
 	};
 }
 async function readLists(db) {
-	const [lists, items] = await Promise.all([db.prepare("SELECT id, name FROM checklists WHERE archived = 0 ORDER BY position, id").all(), db.prepare("SELECT list_id, text FROM checklist_items WHERE until_day IS NULL ORDER BY position, id").all()]);
+	const [lists, items, times] = await Promise.all([db.prepare("SELECT id, name FROM checklists WHERE archived = 0 ORDER BY position, id").all(), db.prepare("SELECT list_id, text FROM checklist_items WHERE until_day IS NULL ORDER BY position, id").all(), readTodoTimes(db)]);
 	return lists.results.map((list) => ({
 		...list,
+		from: times.get(list.id)?.from ?? null,
+		to: times.get(list.id)?.to ?? null,
 		items: items.results.flatMap((item) => item.list_id === list.id ? [item.text] : [])
 	}));
 }
@@ -500,24 +567,34 @@ function closeItems(db, listId, keep = []) {
 	const rest = "list_id = ?1 AND until_day IS NULL AND id NOT IN (SELECT value FROM json_each(?2))";
 	return [db.prepare(`DELETE FROM checklist_items WHERE ${rest} AND from_day = ?3`).bind(listId, kept, day), db.prepare(`UPDATE checklist_items SET until_day = ?3 WHERE ${rest}`).bind(listId, kept, day)];
 }
+function saveTodoTimes(db, listId, from, to) {
+	return from || to ? db.prepare("INSERT OR REPLACE INTO checklist_times (list_id, from_time, to_time) VALUES (?, ?, ?)").bind(listId, from, to) : db.prepare("DELETE FROM checklist_times WHERE list_id = ?").bind(listId);
+}
 /** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
 var checklists = new Hono().get("/", async (c) => c.json(await readLists(c.env.DB))).get("/days/:month", async (c) => {
 	const month = c.req.param("month");
 	if (!isMonth(month)) fail("Nincs ilyen hónap.", 404);
 	const current = workDay();
 	const days = daysIn(month).filter((day) => day <= current);
-	const { listsOn } = await readDays(c.env.DB, `${month}-01`, `${month}-31`);
+	const [{ listsOn }, times] = await Promise.all([readDays(c.env.DB, `${month}-01`, `${month}-31`), readTodoTimes(c.env.DB)]);
 	const result = days.toReversed().flatMap((day) => {
-		const lists = listsOn(day).map((list) => ({
-			id: list.id,
-			name: list.name,
-			items: list.items.map(({ row, tick }) => ({
-				id: row.id,
-				text: row.text,
-				by: tick?.user_name ?? null,
-				at: tick?.ticked_at ?? null
-			}))
-		}));
+		const lists = listsOn(day).map((list) => {
+			const time = times.get(list.id);
+			const later = day === current && todoPhase(time, day) === "kesobb" && time?.from ? `majd ${todoTimeLabel(time.from)} órától` : null;
+			return {
+				id: list.id,
+				name: list.name,
+				from: time?.from ?? null,
+				to: time?.to ?? null,
+				items: list.items.map(({ row, tick }) => ({
+					id: row.id,
+					text: row.text,
+					by: tick?.user_name ?? null,
+					at: tick?.ticked_at ?? null,
+					later: tick ? null : later
+				}))
+			};
+		});
 		return lists.length > 0 ? [{
 			day,
 			open: day === current,
@@ -526,22 +603,25 @@ var checklists = new Hono().get("/", async (c) => c.json(await readLists(c.env.D
 	});
 	return c.json(result);
 }).post("/", async (c) => {
-	const { name, items } = parseList(await readBody(c));
+	const { name, items, from, to } = parseList(await readBody(c));
 	if ((await readLists(c.env.DB)).length >= MAX_LISTS) fail(`Legfeljebb ${MAX_LISTS} lista lehet.`);
 	const id = crypto.randomUUID();
 	const day = workDay();
-	await c.env.DB.batch([c.env.DB.prepare(`INSERT INTO checklists (id, name, position)
+	await c.env.DB.batch([
+		saveTodoTimes(c.env.DB, id, from, to),c.env.DB.prepare(`INSERT INTO checklists (id, name, position)
 				 VALUES (?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM checklists))`).bind(id, name), ...items.map((item, index) => c.env.DB.prepare("INSERT INTO checklist_items (id, list_id, text, position, from_day) VALUES (?, ?, ?, ?, ?)").bind(crypto.randomUUID(), id, item, index, day))]);
 	return c.json(await readLists(c.env.DB), 201);
 }).put("/:id", async (c) => {
 	const listId = await findList(c.env.DB, c.req.param("id"));
-	const { name, items } = parseList(await readBody(c));
+	const { name, items, from, to } = parseList(await readBody(c));
+	await ensureTodoTimes(c.env.DB);
 	const day = workDay();
 	const { results: known } = await c.env.DB.prepare(`SELECT id, text FROM checklist_items WHERE list_id = ? AND (until_day IS NULL OR until_day = ?)
 			 ORDER BY until_day IS NULL`).bind(listId, day).all();
 	const idOf = new Map(known.map((item) => [item.text, item.id]));
 	await c.env.DB.batch([
 		c.env.DB.prepare("UPDATE checklists SET name = ? WHERE id = ?").bind(name, listId),
+		saveTodoTimes(c.env.DB, listId, from, to),
 		...closeItems(c.env.DB, listId, items.flatMap((item) => idOf.get(item) ?? [])),
 		...items.map((item, index) => {
 			const id = idOf.get(item);
@@ -3010,6 +3090,7 @@ api.use(async (c, next) => {
 api.route("/availability", myAvailability);
 api.route("/schedule", approvedSchedule);
 api.route("/pay", myPay);
+api.get("/teendo-szam", async (c) => c.json({ count: await todoCount(c.env.DB, c.get("user")) }));
 api.route("/checklist", todayLists);
 api.route("/materials", materials);
 api.route("/pizzas", pizzas);
@@ -3107,12 +3188,15 @@ var CSS_KIFIZ = ".np-kifizetes{display:grid;gap:.75rem;margin:.25rem 0 1rem;padd
 /** Üzenetek: csapat, témacsoportok, privát üzenetek (oldal, menüpont, olvasatlan-jelzés). */
 var FRONT_PATCHES_CHAT = [["h=(m.unshift({id:`kezdolap`,label:`Kezdőlap`}),", "h=(m.unshift({id:`kezdolap`,label:`Kezdőlap`},{id:`uzenetek`,label:`Üzenetek`}),"], ["h===`kezdolap`&&W(NpKezdo,{admin:p}),", "h===`kezdolap`&&W(NpKezdo,{admin:p}),h===`uzenetek`&&W(NpUzenetek,{room:a}),"], ["W(NpCsereJelzo,{page:h}),", "W(NpCsereJelzo,{page:h}),W(NpUzenetJelzo,{page:h,sub:a}),"], ["és ha közeleg a határidő, ameddig be kell jelölnöd, mikor dolgoznál.", "ha közeleg a határidő, ameddig be kell jelölnöd, mikor dolgoznál, és ha új üzeneted jön."], ["var Wn=document.querySelector(`#app`);", "var NpChatNapF=new Intl.DateTimeFormat(`sv-SE`,{timeZone:`Europe/Budapest`});\nvar NpChatOraF=new Intl.DateTimeFormat(`hu-HU`,{hour:`2-digit`,minute:`2-digit`,timeZone:`Europe/Budapest`});\nvar NpChatNapNev=new Intl.DateTimeFormat(`hu-HU`,{month:`long`,day:`numeric`,weekday:`long`,timeZone:`Europe/Budapest`});\nvar NpChatRovidNap=new Intl.DateTimeFormat(`hu-HU`,{month:`short`,day:`numeric`,timeZone:`Europe/Budapest`});\nfunction NpChatNap(ts){return NpChatNapF.format(new Date(ts))}\nfunction NpChatTegnap(){let d=new Date();d.setDate(d.getDate()-1);return NpChatNapF.format(d)}\nfunction NpChatMikor(ts){let n=NpChatNap(ts);return n===R()?NpChatOraF.format(new Date(ts)):n===NpChatTegnap()?`tegnap`:NpChatRovidNap.format(new Date(ts))}\nfunction NpChatNapCim(ts){let n=NpChatNap(ts);return n===R()?`Ma`:n===NpChatTegnap()?`Tegnap`:NpChatNapNev.format(new Date(ts))}\nfunction NpMonogram(n){return(n||`?`).split(/\\s+/).filter(Boolean).slice(0,2).map(x=>x[0]).join(``).toUpperCase()}\nfunction NpChatJel(n){try{let h=document.documentElement;h.classList.toggle(`np-van-uzenet`,n>0);h.style.setProperty(`--np-uzenet`,`\"${n>99?`99+`:n}\"`)}catch{}}\nfunction NpUzenetJelzo(e){I(()=>{let ok=!0,f=()=>{document.hidden||H(`/chat/unread`).then(x=>{ok&&NpChatJel(x.count)},()=>void 0)};f();let t=setInterval(f,3e4);addEventListener(`visibilitychange`,f);return()=>{ok=!1;clearInterval(t);removeEventListener(`visibilitychange`,f)}},[e.page,e.sub]);return null}\nfunction NpUzenetek(e){let r=e.room;if(r===`uj`)return W(NpUjCsoport,{});if(r)return W(NpBeszelgetes,{id:r},r);return W(NpUzenetLista,{})}\nfunction NpUzenetLista(){let{data:t,setData:sd,error:er}=$(`/chat`),{busy:b,error:e2,run:run}=q();I(()=>{let f=()=>{document.hidden||H(`/chat`).then(sd,()=>void 0)},x=setInterval(f,15e3);return()=>clearInterval(x)},[]);I(()=>{t&&NpChatJel(t.unread)},[t]);if(!t)return er?W(K,{text:er}):W(`p`,{class:`hint`,children:`Betöltés…`});\nlet dm=id=>void run(async()=>{let x=await H(`/chat/dm`,{method:`POST`,body:{userId:id}});location.hash=`#/uzenetek/${x.id}`});\nreturn W(y,{children:[W(`div`,{children:[W(`h1`,{children:`Üzenetek`}),W(`p`,{class:`hint`,children:`Írj az egész csapatnak, egy témacsoportnak vagy privátban egy kollégának.`})]}),W(K,{text:e2}),\nW(`ul`,{class:`np-chat-lista`,children:t.rooms.map(r=>W(`li`,{children:W(`a`,{href:`#/uzenetek/${r.id}`,class:`np-chat-sor${r.unread>0?` np-chat-sor-uj`:``}`,children:[W(`span`,{class:`np-chat-kep np-chat-kep-${r.kind}`,\"aria-hidden\":`true`,children:r.kind===`dm`?NpMonogram(r.name):null}),W(`span`,{class:`np-chat-sor-szoveg`,children:[W(`span`,{class:`np-chat-nev`,children:[r.name,r.kind!==`dm`&&W(`span`,{class:`np-chat-fo`,children:` · ${r.members} fő`}),r.muted&&W(`span`,{class:`np-chat-fo`,children:` · némítva`})]}),W(`span`,{class:`np-chat-elonezet`,children:r.last?`${r.last.mine?`Te`:r.last.name}: ${r.last.text}`:r.kind===`team`?`Az egész csapat közös beszélgetése`:`Még nincs üzenet`})]}),W(`span`,{class:`np-chat-jobb`,children:[r.last&&W(`span`,{class:`np-chat-ido`,children:NpChatMikor(r.last.at)}),r.unread>0&&W(`span`,{class:`np-chat-szam`,children:r.unread})]})]})},r.id))}),\nW(`section`,{class:`np-chat-uj`,children:[W(`h2`,{children:`Új beszélgetés`}),W(`a`,{class:`button primary`,href:`#/uzenetek/uj`,children:`Új témacsoport`}),W(`details`,{class:`np-chat-privat`,children:[W(`summary`,{children:`Privát üzenet egy kollégának`}),t.people.length===0?W(`p`,{class:`hint`,children:`Még nincs más a csapatban.`}):W(`ul`,{class:`np-chat-emberek`,children:t.people.map(p=>W(`li`,{children:W(`button`,{type:`button`,class:`button outline`,disabled:b,onClick:()=>dm(p.id),children:[W(`span`,{class:`np-chat-kep np-chat-kep-dm`,\"aria-hidden\":`true`,children:NpMonogram(p.name)}),p.name]})},p.id))})]})]})]})}\nfunction NpTagok(e){let{people:pp,value:v,onValue:set,me:me}=e;return W(`fieldset`,{children:[W(`legend`,{children:`Kik legyenek benne?`}),W(`div`,{class:`np-chat-tagok`,children:pp.filter(p=>p.id!==me).map(p=>W(`label`,{children:[W(`input`,{type:`checkbox`,checked:v.includes(p.id),onChange:x=>set(x.currentTarget.checked?[...v,p.id]:v.filter(i=>i!==p.id))}),W(`span`,{children:p.name})]},p.id))}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button quiet`,onClick:()=>set(pp.filter(p=>p.id!==me).map(p=>p.id)),children:`Mindenki`}),W(`button`,{type:`button`,class:`button quiet`,onClick:()=>set([]),children:`Senki`})]})]})}\nfunction NpUjCsoport(){let{data:t,error:er}=$(`/chat`),[n,sn]=F(``),[v,sv]=F([]),{busy:b,error:e2,run:run}=q();if(!t)return er?W(K,{text:er}):W(`p`,{class:`hint`,children:`Betöltés…`});return W(y,{children:[W(`a`,{class:`back`,href:`#/uzenetek`,children:`Üzenetek`}),W(`h1`,{children:`Új témacsoport`}),W(`form`,{class:`np-chat-urlap`,onSubmit:x=>{x.preventDefault();run(async()=>{let r=await H(`/chat/groups`,{method:`POST`,body:{name:n,members:v}});location.hash=`#/uzenetek/${r.id}`})},children:[W(J,{label:`A csoport neve`,hint:`pl. Pizzaiolók, Takarítás, Hétvégi csapat`,children:W(`input`,{type:`text`,value:n,maxLength:60,required:!0,onInput:x=>sn(x.currentTarget.value)})}),W(NpTagok,{people:[{id:t.me},...t.people],me:t.me,value:v,onValue:sv}),W(`p`,{class:`hint`,children:`Te is benne leszel. Később is hozzáadhatsz vagy kivehetsz embereket.`}),W(K,{text:e2}),W(`button`,{type:`submit`,class:`button primary`,disabled:b||!n.trim()||v.length===0,children:b?`Létrehozás…`:`Csoport létrehozása`})]})]})}\nfunction NpCsoportBeall(e){let{d:d,onData:od}=e,[n,sn]=F(d.room.name),[v,sv]=F(d.room.members.map(m=>m.id)),{busy:b,error:er,run:run}=q(),[ok,sok]=F(``);return W(`form`,{class:`np-chat-urlap`,onSubmit:x=>{x.preventDefault();run(async()=>{sok(``);let r=await H(`/chat/rooms/${d.room.id}/settings`,{method:`POST`,body:{name:n,members:v}});if(r.left){location.hash=`#/uzenetek`;return}od(r);sok(`Elmentve.`)})},children:[W(J,{label:`A csoport neve`,children:W(`input`,{type:`text`,value:n,maxLength:60,required:!0,onInput:x=>sn(x.currentTarget.value)})}),W(NpTagok,{people:d.people,me:null,value:v,onValue:sv}),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),W(`button`,{type:`submit`,class:`button primary`,disabled:b,children:`Csoport mentése`})]})}\nfunction NpBeszelgetes({id:id}){let[d,sd]=F(null),[er,ser]=F(``),[sz,ssz]=F(``),[sel,ssel]=F(null),{busy:b,error:e2,run:run}=q(),lista=ye(null),lent=ye(!0),db=ye(0),ta=ye(null),\nhoz=()=>H(`/chat/rooms/${id}`).then(x=>{sd(x);ser(``)},x=>ser(U(x)));\nI(()=>{hoz();let f=()=>{document.hidden||hoz()},t=setInterval(f,5e3);addEventListener(`visibilitychange`,f);return()=>{clearInterval(t);removeEventListener(`visibilitychange`,f)}},[id]);\nI(()=>{if(!d)return;let n=d.messages.length?d.messages.at(-1).id:0;if(n!==db.current&&(lent.current||db.current===0||d.messages.at(-1)?.mine))scrollTo(0,document.documentElement.scrollHeight);db.current=n;H(`/chat/unread`).then(x=>NpChatJel(x.count),()=>void 0)},[d]);\nI(()=>{let f=()=>{lent.current=innerHeight+scrollY>=document.documentElement.scrollHeight-120};addEventListener(`scroll`,f,{passive:!0});return()=>removeEventListener(`scroll`,f)},[]);\nif(!d)return W(y,{children:[W(`a`,{class:`back`,href:`#/uzenetek`,children:`Üzenetek`}),er?W(K,{text:er}):W(`p`,{class:`hint`,children:`Betöltés…`})]});\nlet{room:r}=d,kuld=()=>{let s=sz.trim();if(!s||b)return;run(async()=>{lent.current=!0;sd(await H(`/chat/rooms/${id}/messages`,{method:`POST`,body:{text:s}}));ssz(``);ta.current&&(ta.current.style.height=``)})},\nact=(path,body,next)=>void run(async()=>{let x=await H(path,{method:`POST`,body:body??{}});if(x.left){location.hash=`#/uzenetek`;return}sd(x);next&&next()}),\nsorok=[],elozo=null;\nd.messages.forEach((m,i)=>{let nap=NpChatNap(m.at);if(nap!==elozo){sorok.push(W(`li`,{class:`np-chat-nap`,children:W(`span`,{children:NpChatNapCim(m.at)})},`n${nap}`));elozo=nap}let p=d.messages[i-1],folyt=p&&p.userId===m.userId&&NpChatNap(p.at)===nap&&m.at-p.at<3e5;\nsorok.push(W(`li`,{class:`np-uzenet${m.mine?` np-uzenet-sajat`:``}${folyt?` np-uzenet-folyt`:``}${m.deleted?` np-uzenet-torolt`:``}`,children:[!m.mine&&!folyt&&r.kind!==`dm`&&W(`span`,{class:`np-uzenet-nev`,children:m.name}),W(`div`,{class:`np-buborek`,role:m.canDelete?`button`:void 0,tabIndex:m.canDelete?0:void 0,onClick:m.canDelete?()=>ssel(sel===m.id?null:m.id):void 0,children:[m.deleted?`Ezt az üzenetet törölték.`:m.text,W(`span`,{class:`np-uzenet-ido`,children:NpChatOraF.format(new Date(m.at))})]}),sel===m.id&&m.canDelete&&W(`div`,{class:`np-uzenet-muvelet`,children:[W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>act(`/chat/rooms/${id}/messages/${m.id}/delete`,{},()=>ssel(null)),children:`Üzenet törlése`}),W(`button`,{type:`button`,class:`button quiet`,onClick:()=>ssel(null),children:`Mégse`})]})]},m.id))});\nreturn W(y,{children:[W(`div`,{class:`np-chat-fej`,children:[W(`a`,{class:`back`,href:`#/uzenetek`,children:`Üzenetek`}),W(`h1`,{children:r.name}),W(`p`,{class:`hint`,children:r.kind===`team`?`Az egész csapat (${r.members.length} fő)`:r.kind===`dm`?`Privát beszélgetés, csak ti ketten látjátok`:`${r.members.length} fő: ${r.members.map(m=>m.id===d.me?`te`:m.name).join(`, `)}`}),\nW(`details`,{class:`np-chat-beall`,children:[W(`summary`,{children:`Beállítások`}),W(`div`,{class:`np-egyeb-tartalom`,children:[W(`label`,{class:`np-chat-kapcsolo`,children:[W(`input`,{type:`checkbox`,checked:!r.muted,disabled:b,onChange:x=>act(`/chat/rooms/${id}/mute`,{muted:!x.currentTarget.checked})}),W(`span`,{children:`Értesítést kérek a telefonomra az új üzenetekről`})]}),r.kind===`team`&&W(`p`,{class:`hint`,children:`Ebben a beszélgetésben mindenki benne van, aki a csapatban dolgozik.`}),r.canManage&&d.people&&W(NpCsoportBeall,{d:d,onData:sd},r.members.map(m=>m.id).join()+r.name),r.kind===`group`&&!r.canManage&&W(`p`,{class:`hint`,children:`A csoportot ${r.createdBy??`a létrehozója`} hozta létre, ő (vagy a tulajdonos) tud tagokat hozzáadni vagy kivenni.`}),W(`div`,{class:`swap-buttons`,children:[r.canLeave&&W(Y,{label:`Kilépek a csoportból`,ask:!0,disabled:b,title:`Kilépsz a csoportból?`,text:`Nem látod többé az üzeneteit, és nem kapsz róla értesítést. Visszatenni a csoport létrehozója tud.`,onConfirm:()=>act(`/chat/rooms/${id}/leave`)}),r.canManage&&W(Y,{label:`Csoport törlése`,ask:!0,disabled:b,title:`Törlöd a csoportot?`,text:`A csoport és minden üzenete végleg törlődik, mindenkinél.`,onConfirm:()=>act(`/chat/rooms/${id}/delete`)})]})]})]})]}),\nW(K,{text:er}),d.messages.length===0?W(`p`,{class:`hint np-chat-ures`,children:r.kind===`dm`?`Még nem írtatok egymásnak. Írd meg az első üzenetet!`:`Még nincs üzenet. Írd meg az elsőt!`}):W(`ul`,{class:`np-uzenetek`,ref:lista,children:sorok}),\nW(`form`,{class:`np-chat-iro`,onSubmit:x=>{x.preventDefault();kuld()},children:[W(K,{text:e2}),W(`div`,{class:`np-chat-iro-sor`,children:[W(`textarea`,{ref:ta,rows:1,value:sz,maxLength:2e3,placeholder:`Üzenet…`,\"aria-label\":`Üzenet`,onInput:x=>{let el=x.currentTarget;ssz(el.value);el.style.height=``;el.style.height=`${Math.min(el.scrollHeight,160)}px`},onKeyDown:x=>{x.key===`Enter`&&!x.shiftKey&&!x.isComposing&&matchMedia(`(hover: hover) and (pointer: fine)`).matches&&(x.preventDefault(),kuld())}}),W(`button`,{type:`submit`,class:`button primary np-kuld`,disabled:b||!sz.trim(),\"aria-label\":`Küldés`,children:`Küldés`})]})]})]})}\nvar Wn=document.querySelector(`#app`);"]];
 var CSS_CHAT = "[href=\"#/uzenetek\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4h0A1.5 1.5 0 0 1 4 14.5z'/><path d='M8 8.5h8M8 12h5'/></svg>\")}\n.np-van-uzenet .shell header nav [href=\"#/uzenetek\"]:after{content:var(--np-uzenet);color:#fff;background:var(--paradicsom);border-radius:999px;padding:0 .35rem;min-width:1.1rem;font-size:.6875rem;font-weight:700;line-height:1.45;text-align:center}\n@media (width<48rem){.np-van-uzenet .shell header nav>[href=\"#/uzenetek\"]:after{position:absolute;top:.125rem;left:calc(50% + .375rem)}}\n.np-chat-lista{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}\n.np-chat-sor{display:grid;grid-template-columns:2.75rem 1fr auto;gap:.75rem;align-items:center;padding:.75rem;border:1px solid var(--vonal);border-radius:var(--kerek,12px);background:#fff;color:var(--tinta);text-decoration:none}\n.np-chat-sor:hover{background:var(--halvany,#eef4ea)}\n.np-chat-sor-szoveg{display:grid;min-width:0}\n.np-chat-nev{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.np-chat-fo{font-weight:400;color:var(--szurke);font-size:.875rem}\n.np-chat-elonezet{color:var(--szurke);font-size:.9375rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.np-chat-sor-uj .np-chat-nev,.np-chat-sor-uj .np-chat-elonezet{font-weight:700;color:var(--tinta)}\n.np-chat-jobb{display:grid;justify-items:end;gap:.25rem}\n.np-chat-ido{font-size:.8125rem;color:var(--szurke)}\n.np-chat-szam{min-width:1.5rem;padding:0 .4rem;border-radius:999px;background:var(--paradicsom);color:#fff;font-size:.8125rem;font-weight:700;line-height:1.5rem;text-align:center}\n.np-chat-kep{width:2.75rem;height:2.75rem;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:1rem;color:var(--melyzold);background:var(--halvany,#e6efe0);flex:none}\n.np-chat-kep-team,.np-chat-kep-group{background:var(--zold);color:#fff}\n.np-chat-kep-team:before,.np-chat-kep-group:before{content:\"\";width:1.5rem;height:1.5rem;background:currentColor;-webkit-mask:var(--ik) center/contain no-repeat;mask:var(--ik) center/contain no-repeat}\n.np-chat-kep-team{--ik:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='9' cy='8' r='3.2'/><path d='M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6'/><circle cx='17' cy='9' r='2.5'/><path d='M16.5 14.2c2.6.2 4.5 2.6 4.5 5.8'/></svg>\")}\n.np-chat-kep-group{background:var(--melyzold);--ik:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'><path d='M10 4 8 20M16 4l-2 16M4.5 9h16M3.5 15h16'/></svg>\")}\n.np-chat-uj{gap:.75rem}\n.np-chat-uj h2{margin:0}\n.np-chat-privat{border:1px solid var(--vonal);border-radius:var(--kerek,12px);padding:.5rem .875rem}\n.np-chat-privat summary{cursor:pointer;font-weight:600;padding:.25rem 0}\n.np-chat-emberek{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}\n.np-chat-emberek .button{width:100%;max-width:none;justify-content:flex-start;gap:.75rem;display:flex;align-items:center}\n.np-chat-emberek .np-chat-kep{width:2rem;height:2rem;font-size:.8125rem}\n.np-chat-urlap{display:grid;gap:1rem}\n.np-chat-tagok{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.375rem}\n.np-chat-tagok label{display:flex;gap:.5rem;align-items:center;padding:.5rem .625rem;border:1px solid var(--vonal);border-radius:10px;cursor:pointer}\n.np-chat-tagok input{width:1.25rem;height:1.25rem;flex:none}\n.np-chat-fej{display:grid;gap:.25rem}\n.np-chat-fej h1,.np-chat-fej p{margin:0}\n.np-chat-beall{margin-top:.25rem;padding:0 .75rem .25rem;border:1px solid var(--vonal);border-radius:10px}\n.np-chat-beall summary{cursor:pointer;color:var(--szurke);padding:.375rem 0}\n.np-chat-beall .button{width:auto}\n.np-chat-kapcsolo{display:flex;gap:.625rem;align-items:center;cursor:pointer}\n.np-chat-kapcsolo input{width:1.25rem;height:1.25rem;flex:none}\n.np-uzenetek{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.125rem}\n.np-chat-nap{align-self:center;margin:.75rem 0 .375rem;font-size:.8125rem;color:var(--szurke);font-weight:600}\n.np-chat-nap span{background:var(--halvany,#e6efe0);border-radius:999px;padding:.125rem .75rem}\n.np-uzenet{display:flex;flex-direction:column;align-items:flex-start;max-width:85%;margin-top:.5rem}\n.np-uzenet-folyt{margin-top:0}\n.np-uzenet-sajat{align-self:flex-end;align-items:flex-end}\n.np-uzenet-nev{font-size:.8125rem;font-weight:600;color:var(--melyzold);margin:0 0 .125rem .75rem}\n.np-buborek{background:#f0f3ee;border-radius:18px;padding:.5rem .875rem;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.4}\n.np-buborek[role=button]{cursor:pointer}\n.np-uzenet-sajat .np-buborek{background:var(--melyzold);color:#fff}\n.np-uzenet-ido{display:inline-block;margin-left:.5rem;font-size:.6875rem;opacity:.65;vertical-align:baseline;white-space:nowrap}\n.np-uzenet-torolt .np-buborek{background:none;border:1px dashed var(--vonal);color:var(--szurke);font-style:italic}\n.np-uzenet-muvelet{display:flex;gap:.25rem}\n.np-uzenet-muvelet .button{width:auto;min-height:2.25rem;padding:0 .5rem;font-size:.9375rem}\n.np-uzenet-muvelet .button:first-child{color:var(--paradicsom)}\n.np-chat-ures{text-align:center;padding:2rem 0}\n.np-chat-iro{position:sticky;bottom:0;z-index:1;display:grid;gap:.375rem;margin:0 -1.25rem;padding:.625rem 1.25rem;background:#fffffff2;border-top:1px solid var(--vonal);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}\n@media (width<48rem){.np-chat-iro{bottom:calc(4.375rem + env(safe-area-inset-bottom))}}\n.np-chat-iro-sor{display:flex;gap:.5rem;align-items:flex-end}\n.np-chat-iro textarea{flex:1;min-height:2.75rem;max-height:10rem;resize:none;border-radius:22px;padding:.5rem 1rem;line-height:1.5;font:inherit}\n.np-chat-iro .np-kuld{width:auto;flex:none;min-height:2.75rem;border-radius:22px;padding:0 1.125rem}";
+/** Teendők az alsó menüben piros számmal, listánként időablakkal. */
+var FRONT_PATCHES_TEENDO = [["m=p?[{id:`beosztas`,label:`Beosztás`},{id:`mikor`,label:`Mikor dolgoznál?`},{id:`teendok`,label:`Teendők`},","m=p?[{id:`teendok`,label:`Teendők`},{id:`beosztas`,label:`Beosztás`},{id:`mikor`,label:`Mikor dolgoznál?`},"],["W(NpUzenetJelzo,{page:h,sub:a}),","W(NpUzenetJelzo,{page:h,sub:a}),W(NpTeendoJelzo,{page:h}),"],["var Wn=document.querySelector(`#app`);","function NpTeendoJel(n){try{let h=document.documentElement;h.classList.toggle(`np-van-teendo`,n>0);h.style.setProperty(`--np-teendo`,`\"${n>99?`99+`:n}\"`)}catch{}}\nfunction NpTeendoSzam(d){return d&&d.mine?d.lists.filter(l=>l.phase!==`kesobb`).reduce((s,l)=>s+l.items.filter(i=>!i.done).length,0):0}\nfunction NpTeendoJelzo(e){I(()=>{let ok=!0,f=()=>{document.hidden||H(`/teendo-szam`).then(x=>{ok&&NpTeendoJel(x.count)},()=>void 0)};f();let t=setInterval(f,e.page===`teendok`?2e4:6e4);addEventListener(`visibilitychange`,f);return()=>{ok=!1;clearInterval(t);removeEventListener(`visibilitychange`,f)}},[e.page]);return null}\nfunction NpTeendoIdoSzoveg(l){let o=NpKezdoOra;return l.from&&l.to?`${o(l.from)} órától ${o(l.to)} óráig`:l.from?`${o(l.from)} órától`:l.to?`${o(l.to)} óráig`:``}\nfunction NpTeendoAllapot(l){if(!l.from&&!l.to)return null;let o=NpKezdoOra,kesz=l.items.every(i=>i.done);if(l.phase===`kesobb`)return W(`p`,{class:`np-teendo-ido np-teendo-kesobb`,children:`Ráér: ${o(l.from)} órától kell megcsinálni${l.to?`, ${o(l.to)} óráig`:``}.`});if(kesz)return W(`p`,{class:`np-teendo-ido`,children:NpTeendoIdoSzoveg(l)});if(l.phase===`lejart`)return W(`p`,{class:`np-teendo-ido np-teendo-lejart`,children:`Lejárt: ${o(l.to)} óráig meg kellett volna csinálni!`});return W(`p`,{class:`np-teendo-ido np-teendo-most`,children:l.to?`Most kell: ${o(l.to)} óráig legyen kész.`:`Most kell megcsinálni (${o(l.from)} órától).`})}\nfunction NpTeendoIdoMezok(e){let{from:f,to:t,setFrom:sf,setTo:st}=e,inp=(v,s,l)=>W(`input`,{type:`time`,step:300,value:v,\"aria-label\":l,onInput:x=>s(x.currentTarget.value)});return W(`fieldset`,{class:`np-teendo-mezok`,children:[W(`legend`,{children:`Mikor kell megcsinálni? (nem kötelező)`}),W(`div`,{class:`nz-time`,children:[inp(f,sf,`Mettől`),W(`span`,{class:`np-teendo-kotojel`,children:`–`}),inp(t,st,`Meddig`)]}),W(`p`,{class:`hint`,children:`A „mettől” előtt a lista nem piros, és nem számít bele a Teendők melletti piros számba. Például a zárós dolgok 20:30-tól 21:30-ig. Ha üresen hagyod, egész nap esedékes.`}),(f||t)&&W(`button`,{type:`button`,class:`button quiet`,onClick:()=>{sf(``);st(``)},children:`Nincs időpont`})]})}\nvar Wn=document.querySelector(`#app`);"],["o=a.state===`idle`||a.state===`saved`;if(I(","o=a.state===`idle`||a.state===`saved`;I(()=>{e&&NpTeendoJel(NpTeendoSzam(e))},[e]);if(I("],["return W(`section`,{class:`todo`,children:[W(`div`,{class:`title-row`,children:[W(`h2`,{children:e.name}),W(`span`,{class:t===e.items.length?`todo-count todo-full`:`todo-count`,children:t===e.items.length?`Minden kész`:`${t} / ${e.items.length} kész`})]}),","return W(`section`,{class:`todo${e.phase===`kesobb`?` todo-kesobb`:``}`,children:[W(`div`,{class:`title-row`,children:[W(`h2`,{children:e.name}),W(`span`,{class:t===e.items.length?`todo-count todo-full`:`todo-count`,children:t===e.items.length?`Minden kész`:`${t} / ${e.items.length} kész`})]}),NpTeendoAllapot(e),"],["let{list:t,onSaved:n}=e,[r,i]=F(t?.name??``),","let{list:t,onSaved:n}=e,[r,i]=F(t?.name??``),[npTf,npTfS]=F(t?.from??``),[npTt,npTtS]=F(t?.to??``),"],["body:{name:r,items:a.split(","body:{from:npTf,to:npTt,name:r,items:a.split("],["W(K,{text:c}),W(`button`,{type:`submit`,class:`button primary`,disabled:s,children:`Lista mentése`})","W(NpTeendoIdoMezok,{from:npTf,to:npTt,setFrom:npTfS,setTo:npTtS}),W(K,{text:c}),W(`button`,{type:`submit`,class:`button primary`,disabled:s,children:`Lista mentése`})"],["W(`span`,{children:[e.items.length,` tétel`]})","W(`span`,{children:[e.items.length,` tétel`,(e.from||e.to)&&`, ${NpTeendoIdoSzoveg(e)}`]})"],["W(`h2`,{children:t.name}),W(`ul`,{class:`todo-log`,children:t.items.map(t=>W(`li`,{class:t.by!==null&&t.at!==null?`todo-kesz`:`todo-nincs`,","W(`h2`,{children:[t.name,(t.from||t.to)&&W(`span`,{class:`np-teendo-ido-kicsi`,children:` ${NpTeendoIdoSzoveg(t)}`})]}),W(`ul`,{class:`todo-log`,children:t.items.map(t=>W(`li`,{class:t.by!==null&&t.at!==null?`todo-kesz`:t.later?`todo-kesobb`:`todo-nincs`,"],["W(`span`,{class:`shortage`,children:e.open?`még nincs kész`:`kimaradt`})","t.later?W(`span`,{class:`pay-note`,children:t.later}):W(`span`,{class:`shortage`,children:e.open?`még nincs kész`:`kimaradt`})"]];
+var CSS_TEENDO = ".np-van-teendo .shell header nav [href=\"#/teendok\"]:after{content:var(--np-teendo);color:#fff;background:var(--paradicsom);border-radius:999px;padding:0 .35rem;min-width:1.1rem;font-size:.6875rem;font-weight:700;line-height:1.45;text-align:center}\n@media (width<48rem){.np-van-teendo .shell header nav>[href=\"#/teendok\"]:after{position:absolute;top:.125rem;left:calc(50% + .375rem)}}\n.todo:not(.todo-kesobb):has(.picks input:not(:checked)) .todo-count{color:var(--paradicsom);font-weight:600}\n.todo.todo-kesobb .picks label:has(input:not(:checked))>span:first-of-type{color:var(--szurke);font-weight:400}\n.todo.todo-kesobb .picks label:has(input:not(:checked)) input{border-color:var(--vonal)}\n.todo.todo-kesobb h2{color:var(--szurke)}\n.np-teendo-ido{margin:0 0 .5rem;font-size:.9375rem;color:var(--szurke)}\n.np-teendo-most{color:var(--melyzold);font-weight:600}\n.np-teendo-lejart{color:var(--paradicsom);font-weight:700}\n.np-teendo-ido-kicsi{font-size:.875rem;font-weight:400;color:var(--szurke)}\n.todo-log .todo-kesobb>span:first-child{color:var(--szurke)}\n.np-teendo-mezok{border:0;margin:0;padding:0;display:grid;gap:.375rem}\n.np-teendo-mezok legend{font-weight:600;padding:0;margin-bottom:.375rem}\n.np-teendo-mezok .nz-time{max-width:20rem}\n.np-teendo-mezok .np-teendo-kotojel{flex:none}\n.np-teendo-mezok .button{justify-self:start;width:auto}";
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -3123,7 +3207,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
