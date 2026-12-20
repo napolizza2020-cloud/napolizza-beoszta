@@ -874,6 +874,79 @@ var pizzaAdmin = new Hono().post("/", async (c) => {
 	await c.env.FILES.delete(pizzaKey(image.id));
 	return c.json(await readPizzas(c.env.DB));
 });
+// src/nyitas.ts – Nyitás: a kollégák nyitáskor beírják, hány tészta van aznapra, és lefotózzák a nyitó pizzát.
+var NYITAS_SCHEMA = [`CREATE TABLE IF NOT EXISTS opening_reports (
+		day TEXT PRIMARY KEY,
+		dough INTEGER NOT NULL,
+		image_id TEXT NOT NULL,
+		content_type TEXT NOT NULL,
+		size INTEGER NOT NULL,
+		user_id TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	)`];
+var nyitasTablesReady = false;
+async function ensureNyitasTables(db) {
+	if (nyitasTablesReady) return;
+	await db.batch(NYITAS_SCHEMA.map((sql) => db.prepare(sql)));
+	nyitasTablesReady = true;
+}
+var nyitasKey = (imageId) => `nyitas/${imageId}`;
+async function readNyitas(db) {
+	await ensureNyitasTables(db);
+	const { results } = await db.prepare(`SELECT r.*, u.name AS user_name FROM opening_reports r LEFT JOIN users u ON u.id = r.user_id
+		ORDER BY r.day DESC LIMIT 60`).all();
+	return {
+		today: today(),
+		reports: results.map((row) => ({
+			day: row.day,
+			dough: row.dough,
+			image: row.image_id,
+			userName: row.user_name ?? "ismeretlen",
+			at: row.created_at
+		}))
+	};
+}
+/** Minden bejelentkezett felhasználó láthatja és beküldheti (csak a mai napra). */
+var nyitas = new Hono().get("/", async (c) => c.json(await readNyitas(c.env.DB))).get("/images/:id", async (c) => {
+	await ensureNyitasTables(c.env.DB);
+	const row = await c.env.DB.prepare("SELECT * FROM opening_reports WHERE image_id = ?").bind(c.req.param("id")).first();
+	if (!row) return fail("Ez a kép már nincs meg.", 404);
+	const object = await c.env.FILES.get(nyitasKey(row.image_id));
+	if (!object) return fail("A kép nem található.", 404);
+	return c.body(object.body, 200, {
+		"Content-Type": row.content_type,
+		"Content-Length": String(row.size),
+		"Cache-Control": "private, max-age=31536000, immutable",
+		"Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+	});
+}).post("/", async (c) => {
+	await ensureNyitasTables(c.env.DB);
+	const raw = c.req.query("dough") ?? "";
+	if (!/^\d{1,4}$/.test(raw) || Number(raw) > 2e3) fail("Írd be, hány tészta van ma (egy szám).");
+	const bytes = await c.req.arrayBuffer();
+	if (bytes.byteLength === 0) fail("Csatold a nyitó pizza fotóját.");
+	if (bytes.byteLength > PIZZA_IMAGE_MAX) fail("A kép legfeljebb 10 MB lehet.");
+	const type = imageType(bytes);
+	if (!type || !PIZZA_IMAGE_TYPES.includes(type)) fail("Csak JPG, PNG, WebP vagy GIF kép tölthető fel.");
+	const day = today();
+	const old = await c.env.DB.prepare("SELECT image_id FROM opening_reports WHERE day = ?").bind(day).first();
+	const id = crypto.randomUUID();
+	await c.env.FILES.put(nyitasKey(id), bytes, { httpMetadata: { contentType: type } });
+	await c.env.DB.prepare(`INSERT INTO opening_reports (day, dough, image_id, content_type, size, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (day) DO UPDATE SET dough = excluded.dough, image_id = excluded.image_id, content_type = excluded.content_type,
+			size = excluded.size, user_id = excluded.user_id, created_at = excluded.created_at`).bind(day, Number(raw), id, type, bytes.byteLength, c.get("user").id, Date.now()).run();
+	if (old) await c.env.FILES.delete(nyitasKey(old.image_id));
+	return c.json(await readNyitas(c.env.DB), 201);
+});
+/** Az útvonal csak az admin-ellenőrzés mögé köthető be. */
+var nyitasAdmin = new Hono().post("/:day/delete", async (c) => {
+	await ensureNyitasTables(c.env.DB);
+	const row = await c.env.DB.prepare("SELECT image_id FROM opening_reports WHERE day = ?").bind(c.req.param("day")).first();
+	if (!row) return fail("Ez a bejegyzés már nincs meg.", 404);
+	await c.env.DB.prepare("DELETE FROM opening_reports WHERE day = ?").bind(c.req.param("day")).run();
+	await c.env.FILES.delete(nyitasKey(row.image_id));
+	return c.json(await readNyitas(c.env.DB));
+});
 // src/opening.ts
 /** Az útvonal csak az admin-ellenőrzés mögé köthető be (lásd index.ts). */
 var opening = new Hono().put("/", async (c) => {
@@ -2054,7 +2127,7 @@ var pizzaTextBody = bodyLimit({
 	maxSize: 65536,
 	onError: () => fail("Túl hosszú a leírás.")
 });
-api.use(async (c, next) => /^\/api\/admin\/materials\/uploads\/[^/]+\/parts\/\d+$/.test(c.req.path) ? next() : /^\/api\/admin\/pizzas\/[^/]+\/images$/.test(c.req.path) ? pizzaImageBody(c, next) : /^\/api\/admin\/pizzas(\/[^/]+)?$/.test(c.req.path) ? pizzaTextBody(c, next) : smallBody(c, next));
+api.use(async (c, next) => /^\/api\/admin\/materials\/uploads\/[^/]+\/parts\/\d+$/.test(c.req.path) ? next() : /^\/api\/admin\/pizzas\/[^/]+\/images$/.test(c.req.path) || c.req.path === "/api/nyitas" ? pizzaImageBody(c, next) : /^\/api\/admin\/pizzas(\/[^/]+)?$/.test(c.req.path) ? pizzaTextBody(c, next) : smallBody(c, next));
 api.use(async (c, next) => {
 	if (c.req.method !== "GET" && c.req.method !== "HEAD") {
 		if (c.req.header("Origin") !== new URL(c.req.url).origin) fail("Tiltott kérés.", 403);
@@ -2116,6 +2189,7 @@ api.route("/pay", myPay);
 api.route("/checklist", todayLists);
 api.route("/materials", materials);
 api.route("/pizzas", pizzas);
+api.route("/nyitas", nyitas);
 api.route("/stock", stock);
 api.route("/swaps", swaps);
 api.route("/push", pushRoutes);
@@ -2131,6 +2205,7 @@ api.route("/admin/checklists", checklists);
 api.route("/admin/opening", opening);
 api.route("/admin/materials", materialAdmin);
 api.route("/admin/pizzas", pizzaAdmin);
+api.route("/admin/nyitas", nyitasAdmin);
 api.route("/admin/stock", stockAdmin);
 api.route("/admin/swaps", swapAdmin);
 api.all("*", () => fail("Nincs ilyen oldal.", 404));
@@ -2179,12 +2254,20 @@ var FRONT_PATCHES_PIZZA = [
 	["var Wn=document.querySelector(`#app`);", "var NpPizzaNap=new Intl.DateTimeFormat(`hu-HU`,{year:`numeric`,month:`long`,day:`numeric`});\nvar NpPizzaKep=e=>`/api/pizzas/images/${e}`;\nasync function NpPizzaKicsi(f){if(f.type===`image/gif`)return f;try{let b=await createImageBitmap(f,{imageOrientation:`from-image`}),m=1600,s=Math.min(1,m/Math.max(b.width,b.height)),c=document.createElement(`canvas`);c.width=Math.max(1,Math.round(b.width*s));c.height=Math.max(1,Math.round(b.height*s));let x=c.getContext(`2d`);x.fillStyle=`#fff`;x.fillRect(0,0,c.width,c.height);x.drawImage(b,0,0,c.width,c.height);b.close?.();let o=await new Promise(r=>c.toBlob(r,`image/jpeg`,.85));if(o&&o.size>0)return o}catch{}return f}\nasync function NpPizzaFeltolt(id,f){let b=await NpPizzaKicsi(f);if(b.size>10485760)throw Error(`A kép (${f.name}) túl nagy, legfeljebb 10 MB lehet.`);let r;try{r=await fetch(`/api/admin/pizzas/${id}/images`,{method:`POST`,headers:{\"Content-Type\":b.type||`application/octet-stream`},body:b})}catch{throw Error(`Nincs kapcsolat. Ellenőrizd az internetet, és próbáld újra.`)}let d=await r.json().catch(()=>null);if(!r.ok)throw Error(d&&typeof d.error==`string`?d.error:`A képet nem sikerült feltölteni. Próbáld újra.`);return d}\nfunction NpPizzaKepek(e){let{images:t,admin:n,onRemove:r,busy:i}=e;return t.length===0?null:W(`div`,{class:`pizza-kepek`,children:t.map(t=>W(`figure`,{children:[W(`a`,{href:NpPizzaKep(t),target:`_blank`,rel:`noreferrer`,children:W(`img`,{src:NpPizzaKep(t),alt:``,loading:`lazy`})}),n&&W(`button`,{type:`button`,class:`pizza-kep-torol`,disabled:i,\"aria-label\":`Kép törlése`,onClick:()=>r(t),children:`×`})]},t))})}\nfunction NpPizzaUrlap(e){let{item:t,onSaved:n,onCancel:r}=e,[i,a]=F(t?.name??``),[o,s]=F(t?.ingredients??``),[c,l]=F(t?.description??``),[u,d]=F([]),[f,p]=F(``),[w,x]=F(t?.id??null),m=ye(null),{busy:h,error:g,run:_}=q(),v=t?.images??[],b=v.length+u.length>12;return W(`form`,{class:`pizza-urlap`,onSubmit:e=>{e.preventDefault(),_(async()=>{if(b)throw Error(`Egy pizzához legfeljebb 12 kép tartozhat.`);let e={name:i,ingredients:o,description:c},a=w;if(a)n(await H(`/admin/pizzas/${a}`,{method:`PUT`,body:e}),a,!1);else{let t=await H(`/admin/pizzas`,{method:`POST`,body:e});a=t.id,x(a),n(t.pizzas,a,!1)}let r=[...u];try{for(let[e,t]of r.entries()){p(`Képek feltöltése: ${e+1} / ${r.length}`);n(await NpPizzaFeltolt(a,t),a,!1);d(e=>e.slice(1))}}finally{p(``)}m.current&&(m.current.value=``),n(null,a,!0)})},children:[W(J,{label:`A pizza neve`,children:W(`input`,{value:i,maxLength:80,onInput:e=>a(e.currentTarget.value),required:!0,disabled:h})}),W(J,{label:`Hozzávalók`,hint:`Soronként egy, mennyiséggel együtt. Például: 80 g mozzarella`,children:W(`textarea`,{rows:5,value:o,maxLength:3e3,onInput:e=>s(e.currentTarget.value),disabled:h})}),W(J,{label:`Elkészítés`,hint:`Írd le lépésről lépésre, mit milyen sorrendben kell rátenni, mennyi ideig sül, mire figyeljenek.`,children:W(`textarea`,{rows:10,value:c,maxLength:12e3,onInput:e=>l(e.currentTarget.value),disabled:h})}),W(J,{label:v.length?`További képek`:`Képek`,hint:`Választhatsz egyszerre többet is, vagy fotózhatsz a telefonnal. Legfeljebb 12 kép.`,children:W(`input`,{ref:m,type:`file`,accept:`image/*`,multiple:!0,disabled:h,onChange:e=>d([...e.currentTarget.files??[]])})}),u.length>0&&W(`p`,{class:`hint`,children:`${u.length} kép kiválasztva, mentéskor feltöltöm.`}),b&&W(K,{text:`Egy pizzához legfeljebb 12 kép tartozhat.`}),W(K,{text:g}),f&&W(`p`,{class:`hint`,role:`status`,children:f}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`submit`,class:`button primary`,disabled:h||b,children:h?`Mentés…`:t?`Módosítás mentése`:`Pizza mentése`}),W(`button`,{type:`button`,class:`button quiet`,disabled:h,onClick:r,children:`Mégse`})]})]})}\nfunction NpPizzaReszlet(e){let{item:t,admin:n,onData:r}=e,[i,a]=F(!1),{busy:o,error:s,run:c}=q();return W(`div`,{class:`day-editor pizza-reszlet`,children:[i?W(NpPizzaUrlap,{item:t,onSaved:(e,t,n)=>{e&&r(e),n&&a(!1)},onCancel:()=>a(!1)}):W(y,{children:[W(NpPizzaKepek,{images:t.images,admin:n,busy:o,onRemove:e=>c(async()=>{r(await H(`/admin/pizzas/images/${e}/delete`,{method:`POST`}))})}),t.ingredients&&W(`section`,{children:[W(`h3`,{children:`Hozzávalók`}),W(`p`,{class:`pizza-szoveg`,children:t.ingredients})]}),t.description&&W(`section`,{children:[W(`h3`,{children:`Elkészítés`}),W(`p`,{class:`pizza-szoveg`,children:t.description})]}),!t.ingredients&&!t.description&&t.images.length===0&&W(`p`,{class:`hint`,children:`Ehhez a pizzához még nincs leírás.`}),W(K,{text:s}),n&&W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button outline`,disabled:o,onClick:()=>a(!0),children:`Szerkesztés`}),W(Y,{label:`Törlés`,primary:!1,disabled:o,ask:!0,title:`Törlöd ezt: ${t.name}?`,text:`A leírás és a képek végleg törlődnek.`,onConfirm:()=>void c(async()=>{r(await H(`/admin/pizzas/${t.id}/delete`,{method:`POST`}))})})]})]})]})}\nfunction NpPizzak({admin:e}){let{data:t,setData:n,error:r}=$(`/pizzas`),[i,a]=F(``);if(!t)return r?W(K,{text:r}):W(`p`,{class:`hint`,children:`Betöltés…`});return W(y,{children:[W(`h1`,{children:`Új pizzák`}),W(`p`,{class:`hint`,children:e?`Ha bevezetsz egy új pizzát, itt írd le, hogyan kell elkészíteni, és tegyél hozzá képeket. Mindenki látja az appban.`:`Itt találod, hogyan kell elkészíteni az új pizzákat. Koppints egy pizzára a részletekért.`}),e&&(i===`new`?W(`section`,{class:`new-material`,children:[W(`h2`,{children:`Új pizza`}),W(NpPizzaUrlap,{item:null,onSaved:(e,t,r)=>{e&&n(e),r&&a(t)},onCancel:()=>a(``)})]}):W(`button`,{type:`button`,class:`button primary`,onClick:()=>a(`new`),children:`Új pizza felvétele`})),t.length===0&&i!==`new`&&W(`p`,{children:e?`Még nincs egy pizza sem. Vedd fel az elsőt a fenti gombbal.`:`Még nincs leírás. Itt fogod látni, amint a tulajdonos felvesz egy új pizzát.`}),t.length>0&&W(`ul`,{class:`plan pizza-lista`,children:t.map(t=>W(`li`,{class:`plan-day`,children:[W(`button`,{type:`button`,class:`person-pay-head pizza-fej`,\"aria-expanded\":i===t.id,onClick:()=>a(i===t.id?``:t.id),children:[t.images[0]?W(`img`,{class:`pizza-kiskep`,src:NpPizzaKep(t.images[0]),alt:``,loading:`lazy`}):W(`span`,{class:`pizza-kiskep pizza-nincs-kep`,\"aria-hidden\":`true`,children:`🍕`}),W(`span`,{class:`person-name`,children:t.name}),W(`span`,{class:`pay-note`,children:`felvéve: ${NpPizzaNap.format(t.createdAt)}`})]}),i===t.id&&W(NpPizzaReszlet,{item:t,admin:e,onData:n})]},t.id))})]})}\nvar Wn=document.querySelector(`#app`);"]
 ];
 var CSS_PIZZA = ".pizza-szoveg{white-space:pre-wrap;margin:0}.pizza-reszlet h3{margin:0 0 .25rem;font-size:1rem}.pizza-reszlet section{margin:0;padding:0;display:grid;gap:.25rem}.pizza-kepek{display:grid;grid-template-columns:repeat(auto-fill,minmax(8.5rem,1fr));gap:.5rem}.pizza-kepek figure{position:relative;margin:0}.pizza-kepek img{display:block;width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;background:#eef4ea}.pizza-kep-torol{position:absolute;top:.25rem;right:.25rem;width:2.25rem;height:2.25rem;border:0;border-radius:50%;background:#fffffff0;color:var(--paradicsom);font-size:1.4rem;line-height:1;cursor:pointer}.pizza-fej{grid-template-columns:3.5rem 1fr;align-items:center}.pizza-fej .pay-note{grid-column:2}.pizza-kiskep{grid-row:span 2;width:3.5rem;height:3.5rem;object-fit:cover;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:1.75rem;background:#eef4ea}.pizza-urlap{gap:1rem;display:grid}.pizza-urlap textarea{min-height:7rem}";
+/** Nyitás menüpont: napi tésztaszám + fotó a nyitó pizzáról (minden kolléga). */
+var FRONT_PATCHES_NYITAS = [
+	["{id:`teendok`,label:`Teendők`},{id:`beosztas`,label:`Beosztás`}", "{id:`teendok`,label:`Teendők`},{id:`nyitas`,label:`Nyitás`},{id:`beosztas`,label:`Beosztás`}"],
+	["{id:`csere`,label:`Csere`},{id:`keszlet`,label:`Készlet`}", "{id:`csere`,label:`Csere`},{id:`nyitas`,label:`Nyitás`},{id:`keszlet`,label:`Készlet`}"],
+	["h===`csere`&&W(NpCsere,{admin:p}),", "h===`csere`&&W(NpCsere,{admin:p}),h===`nyitas`&&W(NpNyitas,{admin:p}),"],
+	["var Wn=document.querySelector(`#app`);", "var NpNyitasIdo=new Intl.DateTimeFormat(`hu-HU`,{hour:`2-digit`,minute:`2-digit`,timeZone:`Europe/Budapest`});\nvar NpNyitasKep=e=>`/api/nyitas/images/${e}`;\nfunction NpNyitas({admin:e}){let{data:t,setData:n,error:r}=$(`/nyitas`),[d,sd]=F(``),[k,sk]=F(null),[el,sel]=F(``),[j,sj]=F(!1),[ok,sok]=F(``),m=ye(null),{busy:b,error:er,run:run}=q();I(()=>{if(!k){sel(``);return}let o=!0,f=new FileReader;f.onload=()=>{o&&sel(String(f.result))};f.readAsDataURL(k);return()=>{o=!1}},[k]);if(!t)return r?W(K,{text:r}):W(`p`,{class:`hint`,children:`Betöltés…`});let ma=t.reports.find(x=>x.day===t.today),urlap=!ma||j,korabbi=t.reports.filter(x=>x.day!==t.today);return W(y,{children:[W(`h1`,{children:`Nyitás`}),W(`p`,{class:`hint`,children:e?`Nyitáskor a kollégák itt írják be, hány tészta van aznapra, és feltöltenek egy fotót a nyitó pizzáról.`:`Nyitáskor írd be, hány tészta van aznapra, és tölts fel egy fotót a nyitó pizzáról.`}),W(`section`,{class:`nyitas-ma`,children:[W(`h2`,{children:[`Ma, `,X(t.today),`, `,Z(t.today)]}),ma&&!j&&W(y,{children:[W(`p`,{class:`nyitas-szam`,children:[W(`strong`,{children:ma.dough}),` tészta`]}),W(`p`,{class:`hint`,children:`Beküldte: ${ma.userName}, ${NpNyitasIdo.format(ma.at)}`}),W(`a`,{href:NpNyitasKep(ma.image),target:`_blank`,rel:`noreferrer`,children:W(`img`,{class:`nyitas-foto`,src:NpNyitasKep(ma.image),alt:`A mai nyitó pizza`})}),W(`button`,{type:`button`,class:`button outline`,onClick:()=>{sok(``);sd(String(ma.dough));sj(!0)},children:`Javítás`})]}),!ma&&W(`p`,{class:`notice`,children:`Ma még senki nem küldte be.`}),urlap&&W(`form`,{class:`pizza-urlap`,onSubmit:x=>{x.preventDefault(),run(async()=>{if(!/^\\d{1,4}$/.test(d.trim()))throw Error(`Írd be, hány tészta van ma (egy szám).`);if(!k)throw Error(`Csatold a nyitó pizza fotóját.`);let bl=await NpPizzaKicsi(k);if(bl.size>10485760)throw Error(`A kép túl nagy, legfeljebb 10 MB lehet.`);let rs;try{rs=await fetch(`/api/nyitas?dough=${encodeURIComponent(d.trim())}`,{method:`POST`,headers:{\"Content-Type\":bl.type||`application/octet-stream`},body:bl})}catch{throw Error(`Nincs kapcsolat. Ellenőrizd az internetet, és próbáld újra.`)}let dt=await rs.json().catch(()=>null);if(!rs.ok)throw Error(dt&&typeof dt.error==`string`?dt.error:`Nem sikerült beküldeni. Próbáld újra.`);n(dt);sd(``);sk(null);m.current&&(m.current.value=``);sj(!1);sok(`Köszönöm, beküldve.`)})},children:[W(J,{label:`Hány tészta van ma?`,children:W(`input`,{type:`number`,inputmode:`numeric`,min:0,max:2e3,step:1,value:d,onInput:x=>sd(x.currentTarget.value),required:!0,disabled:b})}),W(J,{label:`Fotó a nyitó pizzáról`,hint:`Koppints ide, és fotózd le a telefonnal.`,children:W(`input`,{ref:m,type:`file`,accept:`image/*`,capture:`environment`,required:!0,disabled:b,onChange:x=>sk(x.currentTarget.files?.[0]??null)})}),el&&W(`img`,{class:`nyitas-foto`,src:el,alt:`A kiválasztott fotó`}),W(K,{text:er}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`submit`,class:`button primary`,disabled:b,children:b?`Küldés…`:`Beküldés`}),j&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>{sj(!1);sk(null)},children:`Mégse`})]})]}),W(K,{text:ok,kind:`ok`})]}),korabbi.length>0&&W(`section`,{children:[W(`h2`,{children:`Előző napok`}),W(`ul`,{class:`plan nyitas-lista`,children:korabbi.map(x=>W(`li`,{class:`plan-day nyitas-sor`,children:[W(`a`,{href:NpNyitasKep(x.image),target:`_blank`,rel:`noreferrer`,children:W(`img`,{class:`pizza-kiskep`,src:NpNyitasKep(x.image),alt:`Nyitó pizza, ${X(x.day)}`,loading:`lazy`})}),W(`div`,{children:[W(`p`,{children:[W(`strong`,{children:[X(x.day),`, `,Z(x.day)]}),`: `,x.dough,` tészta`]}),W(`p`,{class:`hint`,children:`${x.userName}, ${NpNyitasIdo.format(x.at)}`})]}),e&&W(Y,{label:`Törlés`,primary:!1,disabled:b,ask:!0,title:`Törlöd a(z) ${X(x.day)} bejegyzést?`,text:`A tésztaszám és a fotó végleg törlődik.`,onConfirm:()=>void run(async()=>{n(await H(`/admin/nyitas/${x.day}/delete`,{method:`POST`}))})})]},x.day))})]})]})}\nvar Wn=document.querySelector(`#app`);"]
+];
+var CSS_NYITAS = ".nyitas-ma{display:grid;gap:.75rem}.nyitas-ma h2,.nyitas-ma p{margin:0}.nyitas-szam{font-size:1.25rem}.nyitas-foto{display:block;width:100%;max-width:28rem;max-height:24rem;object-fit:cover;border-radius:8px;background:#eef4ea}.nyitas-sor{display:grid;grid-template-columns:3.5rem 1fr auto;gap:.75rem;align-items:center}.nyitas-sor p{margin:0}.nyitas-sor .button{width:auto}";
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -2195,7 +2278,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
