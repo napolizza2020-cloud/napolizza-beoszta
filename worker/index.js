@@ -2082,6 +2082,207 @@ var pushRoutes = new Hono().get("/", async (c) => {
 	if (sent === 0) fail("Nem sikerült értesítést küldeni. Kapcsold ki, majd be az értesítéseket, és próbáld újra.");
 	return c.json({ ok: true, sent });
 });
+// src/home.ts – kezdőlap és betegség miatti helyettesítés
+/**
+ * Betegség miatti helyettesítés a már jóváhagyott beosztásban.
+ * Állapotok: open (helyettest keresünk) → filled (valaki elvállalta, a beosztás átíródott); vagy cancelled (visszavonták).
+ */
+var SICK_SCHEMA = [
+	`CREATE TABLE IF NOT EXISTS sick_requests (
+	id TEXT PRIMARY KEY,
+	day TEXT NOT NULL,
+	user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	job TEXT NOT NULL,
+	note TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK (status IN ('open', 'filled', 'cancelled')),
+	filled_by TEXT REFERENCES users (id) ON DELETE SET NULL,
+	created_by TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+)`,
+	`CREATE INDEX IF NOT EXISTS sick_requests_day ON sick_requests (day)`
+];
+var sickTableReady = false;
+async function ensureSickTable(db) {
+	if (sickTableReady) return;
+	await db.batch(SICK_SCHEMA.map((sql) => db.prepare(sql)));
+	sickTableReady = true;
+}
+/** Egy műszak ideje az adott napon (délutánosnál a délutános idő). */
+function shiftTime(openingHours, day, job) {
+	const set = hoursOn(openingHours, day);
+	const span = job === "délutános" ? set.delutanos : set.hours[weekday(day)];
+	return span ? { from: span[0], to: span[1], label: timeLabel(span) } : null;
+}
+/** Ki ugorhat be: aktív alkalmazott, tudja ezt a munkát, és aznap nincs beosztva. */
+function sickCandidates(users, byDay, row) {
+	const team = byDay.get(row.day) ?? [];
+	return users.filter((other) => other.role === "employee" && other.id !== row.user_id && canDo(other, row.job) && !team.some((shift) => shift.user_id === other.id));
+}
+/** Ellenőrzi, hogy a helyettesítés most is érvényes-e. */
+function checkSick(byDay, users, row, claimerId) {
+	const sick = users.find((user) => user.id === row.user_id);
+	const claimer = users.find((user) => user.id === claimerId);
+	if (row.day < today()) return fail("Ez a nap már elmúlt.");
+	if (!sick || !shiftOf(byDay, row.day, sick.id)) return fail(`${sick?.name ?? "A kolléga"} már nincs beosztva erre a napra.`);
+	if (!claimer || claimer.role !== "employee") return fail("Csak alkalmazott ugorhat be.", 403);
+	if (shiftOf(byDay, row.day, claimer.id)) return fail("Ezen a napon már dolgozol.");
+	if (!canDo(claimer, row.job)) return fail(`Ezt a munkát (${row.job}) nem tudod vállalni.`);
+	return { sick, claimer };
+}
+async function findSick(db, id) {
+	await ensureSickTable(db);
+	return await db.prepare("SELECT * FROM sick_requests WHERE id = ?").bind(id).first() ?? fail("Nincs ilyen kérés.", 404);
+}
+/** Minden, ami a kezdőlapon kell, egyetlen kérésben. */
+async function readHome(db, user) {
+	await Promise.all([ensureSickTable(db), ensureSwapTable(db), ensureNyitasTables(db)]);
+	const admin = user.role === "admin";
+	const day = today();
+	const [{ results: users }, byDay, opening, openingHours, { results: sickRows }, nyitasRow, swapRow] = await Promise.all([
+		db.prepare("SELECT * FROM users").all(),
+		readFutureShifts(db),
+		readOpening(db),
+		readOpeningHours(db).catch(() => [DEFAULT_HOURS]),
+		db.prepare("SELECT * FROM sick_requests WHERE day >= ? AND status IN ('open', 'filled') ORDER BY day, created_at").bind(day).all(),
+		db.prepare("SELECT 1 AS ok FROM opening_reports WHERE day = ?").bind(day).first(),
+		admin ? db.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'waiting' AND day >= ?").bind(day).first() : db.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'asked' AND to_user = ? AND day >= ?").bind(user.id, day).first()
+	]);
+	const me = users.find((row) => row.id === user.id) ?? user;
+	const nameOf = (id) => users.find((row) => row.id === id)?.name ?? "?";
+	const collator = new Intl.Collator("hu");
+	const time = (d, job) => shiftTime(openingHours, d, job);
+	const openSick = sickRows.filter((row) => row.status === "open" && shiftOf(byDay, row.day, row.user_id));
+	const sickOf = (d, userId) => openSick.find((row) => row.day === d && row.user_id === userId);
+	const toSick = (row) => ({
+		id: row.id,
+		day: row.day,
+		job: row.job,
+		time: time(row.day, row.job),
+		name: nameOf(row.user_id),
+		note: row.note,
+		status: row.status,
+		filledBy: row.filled_by ? nameOf(row.filled_by) : null,
+		mine: row.user_id === user.id,
+		candidates: row.status === "open" ? sickCandidates(users, byDay, row).length : 0
+	});
+	const todayTeam = (byDay.get(day) ?? []).map((row) => ({
+		id: row.user_id,
+		name: nameOf(row.user_id),
+		job: row.job,
+		time: time(day, row.job),
+		me: row.user_id === user.id,
+		sick: Boolean(sickOf(day, row.user_id))
+	})).toSorted((a, b) => (a.time?.from ?? "").localeCompare(b.time?.from ?? "") || collator.compare(a.job, b.job) || collator.compare(a.name, b.name));
+	const mine = todayTeam.find((row) => row.me) ?? null;
+	const next = [];
+	for (const [d, team] of byDay) {
+		if (d <= day) continue;
+		const own = team.find((row) => row.user_id === user.id);
+		if (own) next.push({ day: d, job: own.job, time: time(d, own.job), sickId: sickOf(d, user.id)?.id ?? null });
+		if (next.length >= 5) break;
+	}
+	let todo = null;
+	if (!admin && mine) try {
+		const work = workDay();
+		const { listsOn } = await readDays(db, work, work);
+		const items = listsOn(work).flatMap((list) => list.items);
+		if (items.length > 0) todo = { done: items.filter((item) => item.tick !== void 0).length, total: items.length };
+	} catch {}
+	const claimable = admin || me.role !== "employee" ? [] : openSick.filter((row) => row.user_id !== user.id && !shiftOf(byDay, row.day, user.id) && canDo(me, row.job));
+	return {
+		today: day,
+		admin,
+		name: me.name,
+		open: isOpen(opening, day) || todayTeam.length > 0,
+		hours: shiftTime(openingHours, day, "pizzaiolo"),
+		mine,
+		team: todayTeam,
+		next,
+		nyitas: Boolean(nyitasRow),
+		todo,
+		swaps: swapRow?.n ?? 0,
+		claimable: claimable.map(toSick),
+		mySick: sickRows.filter((row) => row.user_id === user.id && (row.status === "filled" || openSick.includes(row))).map(toSick),
+		allSick: admin ? sickRows.filter((row) => openSick.includes(row) || row.status === "filled" && row.updated_at > Date.now() - 3 * DAY_MS$1).map(toSick) : []
+	};
+}
+/** Helyettesítés értesítései. */
+async function notifySick(db, row, event, claimerId) {
+	const name = await userName(db, row.user_id);
+	const day = row.day === today() ? `ma (${dayLabel(row.day)})` : dayLabel(row.day);
+	const url = "/#/kezdolap";
+	if (event === "open") {
+		await ensureSickTable(db);
+		const [{ results: users }, byDay] = await Promise.all([db.prepare("SELECT * FROM users").all(), readFutureShifts(db)]);
+		const free = sickCandidates(users, byDay, row).map((user) => user.id);
+		const set = hoursOn(await readOpeningHours(db).catch(() => [DEFAULT_HOURS]), row.day);
+		const span = row.job === "délutános" ? set.delutanos : set.hours[weekday(row.day)];
+		await notifyUsers(db, free, { title: "Helyettes kell", body: `${name} beteg, helyettest keres: ${day}, ${row.job}${span ? `, ${timeLabel(span)}` : ""}. Be tudsz ugrani?`, url });
+		const admins = (await adminIds(db)).filter((id) => id !== row.created_by);
+		return notifyUsers(db, admins, { title: "Betegség miatt helyettes kell", body: `${name} nem tud jönni: ${day}. ${free.length > 0 ? `Szóltam ${free.length} szabad kollégának.` : "Most nincs szabad kolléga, aki beugorhatna."}`, url });
+	}
+	if (event === "filled") {
+		const claimer = await userName(db, claimerId);
+		return notifyUsers(db, [row.user_id, ...await adminIds(db)], { title: "Megvan a helyettes", body: `${claimer} beugrik ${name} helyett: ${day}. A beosztás átíródott.`, url });
+	}
+}
+var home = new Hono().get("/", async (c) => c.json(await readHome(c.env.DB, c.get("user"))));
+var sick = new Hono().get("/count", async (c) => {
+	const user = c.get("user");
+	const data = await readHome(c.env.DB, user);
+	return c.json({ count: user.role === "admin" ? data.allSick.filter((row) => row.status === "open").length : data.claimable.length, admin: user.role === "admin", first: (user.role === "admin" ? data.allSick.find((row) => row.status === "open") : data.claimable[0]) ?? null });
+}).post("/", async (c) => {
+	const db = c.env.DB;
+	const user = c.get("user");
+	const body = await readBody(c);
+	const day = text(body, "day");
+	const note = (typeof body["note"] === "string" ? body["note"] : "").trim().slice(0, 300);
+	const forUser = user.role === "admin" && typeof body["userId"] === "string" && body["userId"] ? body["userId"] : user.id;
+	if (!isDay(day)) fail("Hibás nap.");
+	if (day < today()) fail("Ez a nap már elmúlt.");
+	await ensureSickTable(db);
+	const byDay = await readFutureShifts(db);
+	const shift = shiftOf(byDay, day, forUser);
+	if (!shift) fail(forUser === user.id ? "Erre a napra nem vagy beosztva." : "Ő nincs beosztva erre a napra.");
+	if (await db.prepare("SELECT 1 FROM sick_requests WHERE status = 'open' AND day = ? AND user_id = ?").bind(day, forUser).first()) fail("Erre a napra már keresünk helyettest.");
+	const now = Date.now();
+	const row = { id: crypto.randomUUID(), day, user_id: forUser, job: shift.job, note, created_by: user.id };
+	await db.prepare("INSERT INTO sick_requests (id, day, user_id, job, note, status, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)").bind(row.id, day, forUser, shift.job, note, user.id, now, now).run();
+	notifyLater(c, () => notifySick(db, row, "open"));
+	return c.json(await readHome(db, user), 201);
+}).post("/:id/claim", async (c) => {
+	const db = c.env.DB;
+	const user = c.get("user");
+	const row = await findSick(db, c.req.param("id"));
+	if (row.status !== "open") fail(row.status === "filled" ? "Ezt már elvállalta valaki." : "Ezt a kérést közben visszavonták.", 409);
+	const [{ results: users }, byDay] = await Promise.all([db.prepare("SELECT * FROM users").all(), readFutureShifts(db)]);
+	checkSick(byDay, users, row, user.id);
+	await ensureSwapTable(db);
+	const now = Date.now();
+	// Egy tranzakcióban: csak akkor írjuk át a beosztást, ha tényleg mi foglaltuk le (nem előzött meg senki).
+	const mineNow = "EXISTS (SELECT 1 FROM sick_requests WHERE id = ?4 AND status = 'filled' AND filled_by = ?1)";
+	const [claimed] = await db.batch([
+		db.prepare("UPDATE sick_requests SET status = 'filled', filled_by = ?, updated_at = ? WHERE id = ? AND status = 'open'").bind(user.id, now, row.id),
+		db.prepare(`UPDATE approved_assignments SET user_id = ?1 WHERE day = ?2 AND user_id = ?3 AND ${mineNow}`).bind(user.id, row.day, row.user_id, row.id),
+		db.prepare(`UPDATE OR IGNORE assignments SET user_id = ?1 WHERE day = ?2 AND user_id = ?3 AND ${mineNow}`).bind(user.id, row.day, row.user_id, row.id),
+		saveMonthRates(db, row.day.slice(0, 7)),
+		// A beteg kolléga erre a napra szóló cserekérései már nem érvényesek.
+		db.prepare(`UPDATE swap_requests SET status = 'cancelled', updated_at = ?5 WHERE ${SWAP_OPEN}
+				 AND ((from_user = ?3 AND day = ?2) OR (to_user = ?3 AND return_day = ?2)) AND ${mineNow}`).bind(user.id, row.day, row.user_id, row.id, now)
+	]);
+	if (claimed.meta.changes !== 1) fail("Valaki közben már elvállalta.", 409);
+	notifyLater(c, () => notifySick(db, row, "filled", user.id));
+	return c.json(await readHome(db, user));
+}).post("/:id/cancel", async (c) => {
+	const db = c.env.DB;
+	const user = c.get("user");
+	const row = await findSick(db, c.req.param("id"));
+	if (row.user_id !== user.id && user.role !== "admin") fail("Csak a saját kérésedet vonhatod vissza.", 403);
+	const { meta } = await db.prepare("UPDATE sick_requests SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'open'").bind(Date.now(), row.id).run();
+	if (meta.changes !== 1) fail(row.status === "filled" ? "Már elvállalta valaki, a beosztás átíródott. Ha mégis jönnél, beszéljétek meg, és kérjetek cserét." : "Ez a kérés már le van zárva.", 409);
+	return c.json(await readHome(db, user));
+});
 // src/index.ts
 var LOCAL_HOSTS = /* @__PURE__ */ new Set([
 	"localhost",
@@ -2193,6 +2394,8 @@ api.route("/nyitas", nyitas);
 api.route("/stock", stock);
 api.route("/swaps", swaps);
 api.route("/push", pushRoutes);
+api.route("/home", home);
+api.route("/sick", sick);
 api.use("/admin/*", async (c, next) => {
 	if (c.get("user").role !== "admin") fail("Ehhez nincs jogosultságod.", 403);
 	await next();
@@ -2262,12 +2465,15 @@ var FRONT_PATCHES_NYITAS = [
 	["var Wn=document.querySelector(`#app`);", "var NpNyitasIdo=new Intl.DateTimeFormat(`hu-HU`,{hour:`2-digit`,minute:`2-digit`,timeZone:`Europe/Budapest`});\nvar NpNyitasKep=e=>`/api/nyitas/images/${e}`;\nfunction NpNyitas({admin:e}){let{data:t,setData:n,error:r}=$(`/nyitas`),[d,sd]=F(``),[k,sk]=F(null),[el,sel]=F(``),[j,sj]=F(!1),[ok,sok]=F(``),m=ye(null),{busy:b,error:er,run:run}=q();I(()=>{if(!k){sel(``);return}let o=!0,f=new FileReader;f.onload=()=>{o&&sel(String(f.result))};f.readAsDataURL(k);return()=>{o=!1}},[k]);if(!t)return r?W(K,{text:r}):W(`p`,{class:`hint`,children:`Betöltés…`});let ma=t.reports.find(x=>x.day===t.today),urlap=!ma||j,korabbi=t.reports.filter(x=>x.day!==t.today);return W(y,{children:[W(`h1`,{children:`Nyitás`}),W(`p`,{class:`hint`,children:e?`Nyitáskor a kollégák itt írják be, hány tészta van aznapra, és feltöltenek egy fotót a nyitó pizzáról.`:`Nyitáskor írd be, hány tészta van aznapra, és tölts fel egy fotót a nyitó pizzáról.`}),W(`section`,{class:`nyitas-ma`,children:[W(`h2`,{children:[`Ma, `,X(t.today),`, `,Z(t.today)]}),ma&&!j&&W(y,{children:[W(`p`,{class:`nyitas-szam`,children:[W(`strong`,{children:ma.dough}),` tészta`]}),W(`p`,{class:`hint`,children:`Beküldte: ${ma.userName}, ${NpNyitasIdo.format(ma.at)}`}),W(`a`,{href:NpNyitasKep(ma.image),target:`_blank`,rel:`noreferrer`,children:W(`img`,{class:`nyitas-foto`,src:NpNyitasKep(ma.image),alt:`A mai nyitó pizza`})}),W(`button`,{type:`button`,class:`button outline`,onClick:()=>{sok(``);sd(String(ma.dough));sj(!0)},children:`Javítás`})]}),!ma&&W(`p`,{class:`notice`,children:`Ma még senki nem küldte be.`}),urlap&&W(`form`,{class:`pizza-urlap`,onSubmit:x=>{x.preventDefault(),run(async()=>{if(!/^\\d{1,4}$/.test(d.trim()))throw Error(`Írd be, hány tészta van ma (egy szám).`);if(!k)throw Error(`Csatold a nyitó pizza fotóját.`);let bl=await NpPizzaKicsi(k);if(bl.size>10485760)throw Error(`A kép túl nagy, legfeljebb 10 MB lehet.`);let rs;try{rs=await fetch(`/api/nyitas?dough=${encodeURIComponent(d.trim())}`,{method:`POST`,headers:{\"Content-Type\":bl.type||`application/octet-stream`},body:bl})}catch{throw Error(`Nincs kapcsolat. Ellenőrizd az internetet, és próbáld újra.`)}let dt=await rs.json().catch(()=>null);if(!rs.ok)throw Error(dt&&typeof dt.error==`string`?dt.error:`Nem sikerült beküldeni. Próbáld újra.`);n(dt);sd(``);sk(null);m.current&&(m.current.value=``);sj(!1);sok(`Köszönöm, beküldve.`)})},children:[W(J,{label:`Hány tészta van ma?`,children:W(`input`,{type:`number`,inputmode:`numeric`,min:0,max:2e3,step:1,value:d,onInput:x=>sd(x.currentTarget.value),required:!0,disabled:b})}),W(J,{label:`Fotó a nyitó pizzáról`,hint:`Koppints ide, és fotózd le a telefonnal.`,children:W(`input`,{ref:m,type:`file`,accept:`image/*`,capture:`environment`,required:!0,disabled:b,onChange:x=>sk(x.currentTarget.files?.[0]??null)})}),el&&W(`img`,{class:`nyitas-foto`,src:el,alt:`A kiválasztott fotó`}),W(K,{text:er}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`submit`,class:`button primary`,disabled:b,children:b?`Küldés…`:`Beküldés`}),j&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>{sj(!1);sk(null)},children:`Mégse`})]})]}),W(K,{text:ok,kind:`ok`})]}),korabbi.length>0&&W(`section`,{children:[W(`h2`,{children:`Előző napok`}),W(`ul`,{class:`plan nyitas-lista`,children:korabbi.map(x=>W(`li`,{class:`plan-day nyitas-sor`,children:[W(`a`,{href:NpNyitasKep(x.image),target:`_blank`,rel:`noreferrer`,children:W(`img`,{class:`pizza-kiskep`,src:NpNyitasKep(x.image),alt:`Nyitó pizza, ${X(x.day)}`,loading:`lazy`})}),W(`div`,{children:[W(`p`,{children:[W(`strong`,{children:[X(x.day),`, `,Z(x.day)]}),`: `,x.dough,` tészta`]}),W(`p`,{class:`hint`,children:`${x.userName}, ${NpNyitasIdo.format(x.at)}`})]}),e&&W(Y,{label:`Törlés`,primary:!1,disabled:b,ask:!0,title:`Törlöd a(z) ${X(x.day)} bejegyzést?`,text:`A tésztaszám és a fotó végleg törlődik.`,onConfirm:()=>void run(async()=>{n(await H(`/admin/nyitas/${x.day}/delete`,{method:`POST`}))})})]},x.day))})]})]})}\nvar Wn=document.querySelector(`#app`);"]
 ];
 var CSS_NYITAS = ".nyitas-ma{display:grid;gap:.75rem}.nyitas-ma h2,.nyitas-ma p{margin:0}.nyitas-szam{font-size:1.25rem}.nyitas-foto{display:block;width:100%;max-width:28rem;max-height:24rem;object-fit:cover;border-radius:8px;background:#eef4ea}.nyitas-sor{display:grid;grid-template-columns:3.5rem 1fr auto;gap:.75rem;align-items:center}.nyitas-sor p{margin:0}.nyitas-sor .button{width:auto}";
+/** Kezdőlap (belépés után ez fogad) és betegség miatti helyettesítés. */
+var FRONT_PATCHES_KEZDO = [["var Wn=document.querySelector(`#app`);", "var NpKezdoOra=t=>t.endsWith(`:00`)?String(Number(t.slice(0,2))):t.replace(/^0/,``);\nvar NpKezdoIdo=t=>t?`${NpKezdoOra(t.from)} órától ${NpKezdoOra(t.to)} óráig`:``;\nvar NpKezdoNap=(d,ma)=>d===ma?`ma`:`${X(d)}, ${Z(d)}`;\nvar NpKezdoMunka=(j,t)=>[W(`span`,{class:`job job-${j}`,children:j}),t?` ${t.label}`:null];\nfunction NpBetegUrlap(e){let{day:d,userId:u,name:nm,busy:b,act:act,onClose:cl}=e,[n,sn]=F(``);return W(`form`,{class:`kezdo-urlap`,onSubmit:x=>{x.preventDefault();act(`/sick`,{day:d,userId:u,note:n},nm?`Szóltunk a szabad kollégáknak, hogy ${nm} helyett kellene valaki.`:`Szóltunk a szabad kollégáknak. Értesítünk, amint valaki elvállalja. Jobbulást!`).then(ok=>ok&&cl())},children:[W(`p`,{class:`hint`,children:nm?`A szabad kollégák értesítést kapnak, hogy ${nm} helyett be kellene ugrani. Aki elsőként elvállalja, arra íródik át a beosztás.`:`A szabad kollégák értesítést kapnak a telefonjukra. Aki elsőként elvállalja, arra íródik át a beosztás, és ezt a napot neki számolja a kereset.`}),W(J,{label:`Üzenet a kollégáknak (nem kötelező)`,children:W(`input`,{type:`text`,value:n,maxLength:300,placeholder:`pl. lázas vagyok`,onInput:x=>sn(x.currentTarget.value)})}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`submit`,class:`button primary`,disabled:b,children:b?`Küldés…`:`Helyettest kérek`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:cl,children:`Mégse`})]})]})}\nfunction NpKezdo(e){let{admin:adm}=e,{data:t,setData:sd,error:er}=$(`/home`),{busy:b,error:e2,run:run}=q(),[ok,sok]=F(``),[fm,sf]=F(``),act=(path,body,msg)=>{let r=!1;return run(async()=>{sok(``);sd(await H(path,{method:`POST`,body:body??{}}));r=!0;msg&&sok(msg)}).then(()=>r)};if(!t)return er?W(K,{text:er}):W(`p`,{class:`hint`,children:`Betöltés…`});\nlet ma=t.today,mySickToday=t.mySick.find(s=>s.day===ma),openSick=t.allSick.filter(s=>s.status===`open`),filledSick=t.allSick.filter(s=>s.status===`filled`),urlap=(key,d,u,nm)=>fm===key?W(NpBetegUrlap,{day:d,userId:u,name:nm,busy:b,act:act,onClose:()=>sf(``)}):null,\ncancel=(s,label)=>W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>void act(`/sick/${s.id}/cancel`,{},`Visszavontad a kérést.`),children:label}),\nteendo=[];\nif(adm){t.swaps>0&&teendo.push(W(`li`,{children:W(`a`,{href:`#/csere`,children:`${t.swaps} műszakcsere vár a jóváhagyásodra`})},`csere`));openSick.forEach(s=>teendo.push(W(`li`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:`Helyettes kell: `}),`${s.name}, ${NpKezdoNap(s.day,ma)} `,...NpKezdoMunka(s.job,s.time),W(`span`,{class:`hint`,children:s.candidates>0?` Szóltunk ${s.candidates} szabad kollégának, még senki nem vállalta.`:` Nincs szabad kolléga, aki beugorhatna.`})]}),cancel(s,`Visszavonom`)]},s.id)));filledSick.forEach(s=>teendo.push(W(`li`,{children:[W(`strong`,{children:s.filledBy}),` beugrik `,W(`strong`,{children:s.name}),` helyett: ${NpKezdoNap(s.day,ma)}. A beosztás átíródott.`]},s.id)));t.open&&t.team.length>0&&!t.nyitas&&teendo.push(W(`li`,{children:W(`a`,{href:`#/nyitas`,children:`A mai nyitás (tészta, fotó) még nincs beküldve`})},`nyitas`))}\nelse{t.swaps>0&&teendo.push(W(`li`,{children:W(`a`,{href:`#/csere`,children:`Egy kolléga cserét kér tőled`})},`csere`));t.mine&&!mySickToday&&!t.nyitas&&teendo.push(W(`li`,{children:W(`a`,{href:`#/nyitas`,children:`A mai nyitás (tészta, fotó) még nincs beküldve`})},`nyitas`));t.mine&&t.todo&&teendo.push(W(`li`,{children:W(`a`,{href:`#/teendok`,children:`Mai teendők: ${t.todo.done} / ${t.todo.total} kész`})},`teendok`));t.mySick.filter(s=>s.status===`filled`&&s.day!==ma).forEach(s=>teendo.push(W(`li`,{children:[W(`strong`,{children:s.filledBy}),` beugrik helyetted: ${NpKezdoNap(s.day,ma)}.`]},s.id)))}\nlet gombok=adm?[[`beosztas`,`Beosztás`],[`csere`,`Csere`],[`nyitas`,`Nyitás`],[`teendok`,`Teendők`],[`kereset`,`Kereset`],[`csapat`,`Csapat`]]:[[`teendok`,`Teendők`],[`nyitas`,`Nyitás`],[`beosztas`,`Beosztás`],[`csere`,`Csere`],[`kereset`,`Kereset`],[`mikor`,`Mikor dolgoznál?`]];\nlet mai;if(adm)mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma dolgozik`}),!t.open?W(`p`,{children:`Ma zárva vagyunk.`}):t.team.length===0?W(`p`,{class:`hint`,children:`Mára nincs jóváhagyott beosztás.`}):W(`ul`,{class:`kezdo-lista`,children:t.team.map(m=>W(`li`,{children:[W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:m.name}),` `,...NpKezdoMunka(m.job,m.time),m.sick&&W(`span`,{class:`kezdo-beteg`,children:` beteg, helyettest keresünk`})]}),!m.sick&&fm!==`${ma}|${m.id}`&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>{sok(``);sf(`${ma}|${m.id}`)},children:`Beteg lett`})]}),urlap(`${ma}|${m.id}`,ma,m.id,m.name)]},m.id))})]});\nelse if(t.mine)mai=W(`section`,{class:`kezdo-ma kezdo-dolgozol`,children:[W(`h2`,{children:`Ma dolgozol`}),W(`p`,{class:`kezdo-ido`,children:NpKezdoIdo(t.mine.time)||`Ma`}),W(`p`,{children:[W(`span`,{class:`job job-${t.mine.job}`,children:t.mine.job}),t.team.length>1&&[` Veled dolgozik: `,t.team.filter(m=>!m.me).map(m=>`${m.name} (${m.job})`).join(`, `)]]}),mySickToday?W(`div`,{class:`notice`,children:[W(`p`,{children:[`Jelezted, hogy beteg vagy. `,mySickToday.candidates>0?`Szóltunk ${mySickToday.candidates} szabad kollégának, értesítünk, amint valaki elvállalja.`:`Most nincs szabad kolléga, aki beugorhatna. A tulajdonos tud róla.`]}),W(`div`,{class:`swap-buttons`,children:cancel(mySickToday,`Mégis be tudok jönni`)})]}):fm===ma?urlap(ma,ma):W(`button`,{type:`button`,class:`button outline`,onClick:()=>{sok(``);sf(ma)},children:`Beteg vagyok, helyettes kell`})]});\nelse{let pot=t.mySick.find(s=>s.day===ma&&s.status===`filled`);mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma nem dolgozol`}),pot?W(`p`,{children:[W(`strong`,{children:pot.filledBy}),` dolgozik helyetted. Jobbulást!`]}):W(`p`,{class:`hint`,children:t.open?(t.hours?`Ma ${NpKezdoOra(t.hours.from)} és ${NpKezdoOra(t.hours.to)} óra között vagyunk nyitva.`:`Ma nyitva vagyunk.`):`Ma zárva vagyunk.`})]})}\nreturn W(y,{children:[W(`div`,{children:[W(`h1`,{children:`Szia, ${t.name}!`}),W(`p`,{class:`hint`,children:`Ma ${X(ma)}, ${Z(ma)}`})]}),W(K,{text:e2}),W(K,{text:ok,kind:`ok`}),t.claimable.map(s=>W(`section`,{class:`notice kezdo-kell`,children:[W(`p`,{children:[W(`strong`,{children:`Helyettes kell! `}),`${s.name} beteg: `,W(`strong`,{children:NpKezdoNap(s.day,ma)}),`, `,...NpKezdoMunka(s.job,s.time)]}),s.note&&W(`p`,{class:`hint`,children:`„${s.note}”`}),W(`div`,{class:`swap-buttons`,children:W(Y,{label:`Beugrom helyette`,primary:!0,disabled:b,ask:!0,title:`Beugrasz ${s.name} helyett?`,text:`${NpKezdoNap(s.day,ma)}${s.time?`, ${NpKezdoIdo(s.time)}`:``} (${s.job}). A beosztás átíródik a nevedre, és ezt a napot neked számolja a kereset.`,onConfirm:()=>void act(`/sick/${s.id}/claim`,{},`Köszönjük! Beírtunk a beosztásba.`)})})]},s.id)),mai,teendo.length>0&&W(`section`,{children:[W(`h2`,{children:adm?`Mi vár rád`:`Teendőid`}),W(`ul`,{class:`kezdo-lista`,children:teendo})]}),adm&&teendo.length===0&&W(`section`,{children:[W(`h2`,{children:`Mi vár rád`}),W(`p`,{class:`hint`,children:`Most nincs teendőd.`})]}),!adm&&W(`section`,{children:[W(`h2`,{children:`Következő napjaid`}),t.next.length===0?W(`p`,{class:`hint`,children:`A jóváhagyott beosztásban most nincs több napod.`}):W(`ul`,{class:`kezdo-lista`,children:t.next.map(n=>W(`li`,{children:[W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:`${X(n.day)}, ${Z(n.day)}`}),` `,...NpKezdoMunka(n.job,n.time),n.sickId&&W(`span`,{class:`kezdo-beteg`,children:` helyettest keresünk`})]}),n.sickId?cancel({id:n.sickId},`Visszavonom`):fm!==n.day&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>{sok(``);sf(n.day)},children:`Helyettes kell`})]}),urlap(n.day,n.day)]},n.day))})]}),W(`div`,{class:`kezdo-gombok`,role:`navigation`,\"aria-label\":`Gyors elérés`,children:gombok.map(([id,l])=>W(`a`,{class:`button outline`,href:`#/${id}`,children:l},id))})]})}\nfunction NpBetegJelzo(e){let[t,n]=F(null);I(()=>{H(`/sick/count`).then(n,()=>void 0)},[e.page]);return t&&t.count>0&&e.page!==`kezdolap`?W(`p`,{class:`notice`,children:[t.admin?`${t.count} beteg kollégához még nincs helyettes. `:`Helyettes kell: ${t.first.name} beteg (${t.first.day===R()?`ma`:X(t.first.day)}). `,W(`a`,{href:`#/kezdolap`,children:`Megnézem`})]}):null}\nvar Wn=document.querySelector(`#app`);"], ["h=m.find(e=>e.id===i)?.id??m[0]?.id", "h=(m.unshift({id:`kezdolap`,label:`Kezdőlap`}),m.find(e=>e.id===i)?.id??m[0]?.id)"], ["h===`nyitas`&&W(NpNyitas,{admin:p}),", "h===`nyitas`&&W(NpNyitas,{admin:p}),h===`kezdolap`&&W(NpKezdo,{admin:p}),"], ["W(NpCsereJelzo,{page:h}),", "W(NpCsereJelzo,{page:h}),W(NpBetegJelzo,{page:h}),"]];
+var CSS_KEZDO = ".kezdo-ma,.kezdo-kell{display:grid;gap:.5rem}.kezdo-ma p,.kezdo-kell p{margin:0}.kezdo-dolgozol{border:2px solid var(--zold);border-radius:8px;padding:1rem}.kezdo-ido{font-size:1.5rem;font-weight:700;font-family:Sansita,Asap Variable,sans-serif}.kezdo-ma .button,.kezdo-kell .button{width:auto}.kezdo-lista{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}.kezdo-lista>li{border:1px solid var(--vonal);border-radius:6px;padding:.625rem .75rem;display:block}.kezdo-lista>li>*+*{margin-top:.5rem}.kezdo-sor{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}.kezdo-sor .button{width:auto;min-height:2.5rem;padding:.25rem .75rem}.kezdo-beteg{color:var(--paradicsom);font-weight:600}.kezdo-urlap{display:grid;gap:.75rem}.kezdo-gombok{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.625rem}.kezdo-gombok .button{max-width:none;min-height:3.5rem}.kezdo-kell{border-left:4px solid var(--paradicsom)}";
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -2278,7 +2484,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
