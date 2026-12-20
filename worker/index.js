@@ -1433,6 +1433,184 @@ var stockAdmin = new Hono().get("/:day", async (c) => {
 	await c.env.DB.prepare("UPDATE stock_items SET removed = 1 WHERE id = ?").bind(c.req.param("id")).run();
 	return c.json(await readStock(c.env.DB, currentDay()));
 });
+// src/swaps.ts
+/**
+ * Műszakcsere: az egyik dolgozó felajánlja a jóváhagyott beosztásbeli napját egy kollégának
+ * (ha akarja, cserébe elvállalja a kolléga egyik napját). A kolléga elfogadja, majd a tulajdonos
+ * egy gombbal jóváhagyja; akkor íródik át a beosztás (a jóváhagyott és a tervezet is).
+ * Állapotok: asked (a kollégára vár) → waiting (a tulajdonosra vár) → approved;
+ * vagy declined (a kolléga nem vállalta), rejected (a tulajdonos elutasította), cancelled (visszavonta).
+ */
+var SWAP_OPEN = "status IN ('asked', 'waiting')";
+var SWAP_SCHEMA = `CREATE TABLE IF NOT EXISTS swap_requests (
+	id TEXT PRIMARY KEY,
+	day TEXT NOT NULL,
+	from_user TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	to_user TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	return_day TEXT,
+	note TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK (status IN ('asked', 'waiting', 'approved', 'declined', 'rejected', 'cancelled')),
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+)`;
+var swapTableReady = false;
+async function ensureSwapTable(db) {
+	if (swapTableReady) return;
+	await db.prepare(SWAP_SCHEMA).run();
+	swapTableReady = true;
+}
+function canDo(user, job) {
+	return user.archived_at === null && (job === "pultos" ? user.is_pultos : user.is_pizzaiolo) === 1;
+}
+/** A jövőbeli (mai és későbbi) jóváhagyott beosztás, napokra bontva. */
+async function readFutureShifts(db) {
+	const { results } = await db.prepare("SELECT day, user_id, job FROM approved_assignments WHERE day >= ? ORDER BY day").bind(today()).all();
+	const byDay = new Map();
+	for (const row of results) byDay.set(row.day, [...byDay.get(row.day) ?? [], row]);
+	return byDay;
+}
+const shiftOf = (byDay, day, userId) => (byDay.get(day) ?? []).find((row) => row.user_id === userId);
+/** Ellenőrzi, hogy a csere most is végrehajtható-e; hiba esetén magyar szöveggel áll meg. */
+function checkSwap(byDay, users, swap) {
+	const from = users.find((user) => user.id === swap.from_user);
+	const to = users.find((user) => user.id === swap.to_user);
+	if (!from || !to) return fail("Az egyik dolgozó már nincs a csapatban.");
+	if (swap.day < today()) return fail("Ez a nap már elmúlt.");
+	const given = shiftOf(byDay, swap.day, from.id);
+	if (!given) return fail(`${from.name} már nincs beosztva erre a napra.`);
+	if (shiftOf(byDay, swap.day, to.id)) return fail(`${to.name} már dolgozik ezen a napon.`);
+	if (!canDo(to, given.job)) return fail(`${to.name} nem tudja vállalni (${given.job}).`);
+	if (swap.return_day) {
+		if (swap.return_day < today()) return fail("A cserenap már elmúlt.");
+		const taken = shiftOf(byDay, swap.return_day, to.id);
+		if (!taken) return fail(`${to.name} már nincs beosztva a cserenapra.`);
+		if (shiftOf(byDay, swap.return_day, from.id)) return fail(`${from.name} már dolgozik a cserenapon.`);
+		if (!canDo(from, taken.job)) return fail(`${from.name} nem tudja vállalni a cserenapot (${taken.job}).`);
+	}
+	return { from, to, given };
+}
+async function readSwaps(db, user) {
+	await ensureSwapTable(db);
+	const admin = user.role === "admin";
+	const [{ results: users }, byDay, { results: rows }] = await Promise.all([
+		db.prepare("SELECT * FROM users").all(),
+		readFutureShifts(db),
+		db.prepare(`SELECT * FROM swap_requests WHERE (${SWAP_OPEN} OR updated_at > ?2)
+				 AND (?1 IS NULL OR from_user = ?1 OR to_user = ?1) ORDER BY day, created_at`).bind(admin ? null : user.id, Date.now() - 14 * DAY_MS$1).all()
+	]);
+	const nameOf = (id) => users.find((row) => row.id === id)?.name ?? "?";
+	const jobOn = (day, id) => day ? shiftOf(byDay, day, id)?.job ?? null : null;
+	const requests = rows.map((row) => ({
+		id: row.id,
+		day: row.day,
+		returnDay: row.return_day,
+		job: jobOn(row.day, row.from_user) ?? jobOn(row.day, row.to_user),
+		returnJob: jobOn(row.return_day, row.to_user) ?? jobOn(row.return_day, row.from_user),
+		fromName: nameOf(row.from_user),
+		toName: nameOf(row.to_user),
+		note: row.note,
+		status: row.status,
+		mine: row.from_user === user.id,
+		forMe: row.to_user === user.id
+	}));
+	const me = users.find((row) => row.id === user.id);
+	const busy = new Set(rows.filter((row) => (row.status === "asked" || row.status === "waiting") && row.from_user === user.id).map((row) => row.day));
+	const shifts = [];
+	for (const [day, team] of byDay) {
+		const own = team.find((row) => row.user_id === user.id);
+		if (!own) continue;
+		const candidates = users.filter((other) => other.id !== user.id && canDo(other, own.job) && !team.some((row) => row.user_id === other.id)).map((other) => {
+			const returnDays = [];
+			for (const [otherDay, otherTeam] of byDay) {
+				const theirs = otherTeam.find((row) => row.user_id === other.id);
+				if (theirs && otherDay !== day && !otherTeam.some((row) => row.user_id === user.id) && canDo(me, theirs.job)) returnDays.push({ day: otherDay, job: theirs.job });
+			}
+			return { id: other.id, name: other.name, returnDays };
+		}).toSorted((a, b) => a.name.localeCompare(b.name, "hu"));
+		shifts.push({ day, job: own.job, pending: busy.has(day), candidates });
+	}
+	return { admin, shifts, requests };
+}
+async function findSwap(db, id) {
+	await ensureSwapTable(db);
+	return await db.prepare("SELECT * FROM swap_requests WHERE id = ?").bind(id).first() ?? fail("Nincs ilyen cserekérés.", 404);
+}
+async function setSwapStatus(db, id, from, to) {
+	const { meta } = await db.prepare("UPDATE swap_requests SET status = ?, updated_at = ? WHERE id = ? AND status = ?").bind(to, Date.now(), id, from).run();
+	if (meta.changes !== 1) fail("Ezt a kérést közben már valaki módosította. Frissítsd az oldalt.", 409);
+}
+var swaps = new Hono().get("/", async (c) => c.json(await readSwaps(c.env.DB, c.get("user")))).get("/count", async (c) => {
+	const user = c.get("user");
+	await ensureSwapTable(c.env.DB);
+	const row = user.role === "admin"
+		? await c.env.DB.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'waiting' AND day >= ?").bind(today()).first()
+		: await c.env.DB.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'asked' AND to_user = ? AND day >= ?").bind(user.id, today()).first();
+	return c.json({ count: row?.n ?? 0, admin: user.role === "admin" });
+}).post("/", async (c) => {
+	const user = c.get("user");
+	const body = await readBody(c);
+	const day = text(body, "day");
+	const toUser = text(body, "toUserId");
+	const returnDay = typeof body["returnDay"] === "string" && body["returnDay"] !== "" ? body["returnDay"] : null;
+	const note = (typeof body["note"] === "string" ? body["note"] : "").trim().slice(0, 300);
+	if (!isDay(day) || returnDay !== null && !isDay(returnDay)) fail("Hibás nap.");
+	await ensureSwapTable(c.env.DB);
+	const [{ results: users }, byDay] = await Promise.all([c.env.DB.prepare("SELECT * FROM users").all(), readFutureShifts(c.env.DB)]);
+	if (!users.some((row) => row.id === toUser) || toUser === user.id) fail("Válassz egy kollégát.");
+	checkSwap(byDay, users, { day, from_user: user.id, to_user: toUser, return_day: returnDay });
+	if (await c.env.DB.prepare(`SELECT 1 FROM swap_requests WHERE ${SWAP_OPEN} AND from_user = ? AND day = ?`).bind(user.id, day).first()) fail("Erre a napra már van folyamatban lévő cserekérésed.");
+	const now = Date.now();
+	await c.env.DB.prepare("INSERT INTO swap_requests (id, day, from_user, to_user, return_day, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'asked', ?, ?)").bind(crypto.randomUUID(), day, user.id, toUser, returnDay, note, now, now).run();
+	return c.json(await readSwaps(c.env.DB, user));
+}).post("/:id/accept", async (c) => {
+	const user = c.get("user");
+	const swap = await findSwap(c.env.DB, c.req.param("id"));
+	if (swap.to_user !== user.id) fail("Ezt a kérést nem neked küldték.", 403);
+	const [{ results: users }, byDay] = await Promise.all([c.env.DB.prepare("SELECT * FROM users").all(), readFutureShifts(c.env.DB)]);
+	checkSwap(byDay, users, swap);
+	await setSwapStatus(c.env.DB, swap.id, "asked", "waiting");
+	return c.json(await readSwaps(c.env.DB, user));
+}).post("/:id/decline", async (c) => {
+	const user = c.get("user");
+	const swap = await findSwap(c.env.DB, c.req.param("id"));
+	if (swap.to_user !== user.id) fail("Ezt a kérést nem neked küldték.", 403);
+	await setSwapStatus(c.env.DB, swap.id, swap.status === "waiting" ? "waiting" : "asked", "declined");
+	return c.json(await readSwaps(c.env.DB, user));
+}).post("/:id/cancel", async (c) => {
+	const user = c.get("user");
+	const swap = await findSwap(c.env.DB, c.req.param("id"));
+	if (swap.from_user !== user.id) fail("Csak a saját kérésedet vonhatod vissza.", 403);
+	await setSwapStatus(c.env.DB, swap.id, swap.status === "waiting" ? "waiting" : "asked", "cancelled");
+	return c.json(await readSwaps(c.env.DB, user));
+});
+/** Csak a tulajdonosnak (az admin-ellenőrzés mögé kötve). */
+var swapAdmin = new Hono().post("/:id/approve", async (c) => {
+	const db = c.env.DB;
+	const swap = await findSwap(db, c.req.param("id"));
+	if (swap.status !== "waiting") fail(swap.status === "asked" ? "A kolléga még nem fogadta el a cserét." : "Ez a kérés már le van zárva.", 409);
+	const [{ results: users }, byDay] = await Promise.all([db.prepare("SELECT * FROM users").all(), readFutureShifts(db)]);
+	checkSwap(byDay, users, swap);
+	const move = (day, from, to) => [
+		db.prepare("UPDATE approved_assignments SET user_id = ? WHERE day = ? AND user_id = ?").bind(to, day, from),
+		db.prepare("UPDATE OR IGNORE assignments SET user_id = ? WHERE day = ? AND user_id = ?").bind(to, day, from)
+	];
+	const months = [...new Set([swap.day, swap.return_day].filter(Boolean).map((day) => day.slice(0, 7)))];
+	await db.batch([
+		db.prepare("UPDATE swap_requests SET status = 'approved', updated_at = ? WHERE id = ?").bind(Date.now(), swap.id),
+		...move(swap.day, swap.from_user, swap.to_user),
+		...swap.return_day ? move(swap.return_day, swap.to_user, swap.from_user) : [],
+		...months.map((month) => saveMonthRates(db, month)),
+		// Az ugyanerre a napra szóló többi nyitott kérés már nem érvényes.
+		db.prepare(`UPDATE swap_requests SET status = 'cancelled', updated_at = ?1 WHERE ${SWAP_OPEN} AND id <> ?2
+				 AND (day IN (?3, ?4) OR return_day IN (?3, ?4)) AND (from_user IN (?5, ?6) OR to_user IN (?5, ?6))`).bind(Date.now(), swap.id, swap.day, swap.return_day ?? swap.day, swap.from_user, swap.to_user)
+	]);
+	return c.json(await readSwaps(db, c.get("user")));
+}).post("/:id/reject", async (c) => {
+	const swap = await findSwap(c.env.DB, c.req.param("id"));
+	if (swap.status !== "waiting" && swap.status !== "asked") fail("Ez a kérés már le van zárva.", 409);
+	await setSwapStatus(c.env.DB, swap.id, swap.status, "rejected");
+	return c.json(await readSwaps(c.env.DB, c.get("user")));
+});
 // src/index.ts
 var LOCAL_HOSTS = /* @__PURE__ */ new Set([
 	"localhost",
@@ -1532,6 +1710,7 @@ api.route("/pay", myPay);
 api.route("/checklist", todayLists);
 api.route("/materials", materials);
 api.route("/stock", stock);
+api.route("/swaps", swaps);
 api.use("/admin/*", async (c, next) => {
 	if (c.get("user").role !== "admin") fail("Ehhez nincs jogosultságod.", 403);
 	await next();
@@ -1544,6 +1723,7 @@ api.route("/admin/checklists", checklists);
 api.route("/admin/opening", opening);
 api.route("/admin/materials", materialAdmin);
 api.route("/admin/stock", stockAdmin);
+api.route("/admin/swaps", swapAdmin);
 api.all("*", () => fail("Nincs ilyen oldal.", 404));
 app.route("/api", api);
 
@@ -1553,8 +1733,16 @@ var FRONT_PATCHES = [["var rn=[`pizzaiolo`,`pultos`],", "var rn=[`pizzaiolo`,`pu
 var FRONT_PATCHES_2 = [["var ct={yes:`dolgoznék`,no:`nem tudok`},lt={yes:`dolgozna`,no:`nem tud`};", "var ct={yes:`dolgoznék`,afternoon:`pénteken csak délután (17–21)`,no:`nem tudok`},lt={yes:`dolgozna`,afternoon:`csak délután`,no:`nem tud`};"], ["function dt(e){return e===void 0?`yes`:e===`yes`?`no`:null}", "function dt(e,d){return e===void 0?`yes`:e===`yes`?(d&&B(d)===4?`afternoon`:`no`):e===`afternoon`?`no`:null}"], ["W(`li`,{children:[W(`span`,{class:`mark mark-no`}),` `,e.no]}),", "W(`li`,{children:[W(`span`,{class:`mark mark-afternoon`}),` `,e.afternoon]}),W(`li`,{children:[W(`span`,{class:`mark mark-no`}),` `,e.no]}),"], ["u({[e]:dt(i)})", "u({[e]:dt(i,e)})"], ["d(e.id,t,dt(n))", "d(e.id,t,dt(n,t))"], ["egyszer, ha dolgoznál, kétszer, ha nem tudsz.", "egyszer, ha dolgoznál, kétszer, ha nem tudsz. Pénteken kétszer: csak délután (17–21), háromszor: nem tudsz."], ["class:r===`yes`||n.owner?`pick-note`", "class:r===`yes`||n.owner||r===`afternoon`&&o===`délutános`?`pick-note`"], ["{yes:`dolgozna`,no:`nem tud`}[r]", "{yes:`dolgozna`,afternoon:`csak délután`,no:`nem tud`}[r]"], ["return!r?.owner&&r?.days[t.day]!==`yes`}", "return!r?.owner&&r?.days[t.day]!==`yes`&&!(r?.days[t.day]===`afternoon`&&e.job===`délutános`)}"]];
 /** Adminnál a Teendők a Kereset helyén. */
 var FRONT_PATCHES_3 = [["{id:`kereset`,label:`Kereset`},{id:`keszlet`,label:`Készlet`},{id:`teendok`,label:`Teendők`},{id:`oktatas`,label:`Oktatás`},{id:`csapat`,label:`Csapat`}","{id:`teendok`,label:`Teendők`},{id:`keszlet`,label:`Készlet`},{id:`kereset`,label:`Kereset`},{id:`oktatas`,label:`Oktatás`},{id:`csapat`,label:`Csapat`}"]];
+/** Műszakcsere oldal (Csere menüpont) és értesítő sáv; a felület ide tartozó része. */
+var FRONT_PATCHES_4 = [
+	["var Wn=document.querySelector(`#app`);", "var NpCsereAllapot={asked:`a kollégára vár`,waiting:`jóváhagyásra vár`,approved:`jóváhagyva`,declined:`a kolléga nem vállalta`,rejected:`elutasítva`,cancelled:`visszavonva`};\nfunction NpCsereNap(d,j){return[X(d),`, `,Z(d),j?[` `,W(`span`,{class:`job job-${j}`,children:j})]:null]}\nfunction NpCsereSor(e){let{r,act,run,busy,admin}=e;return W(`li`,{class:`swap-item swap-${r.status}`,children:[W(`p`,{children:[W(`strong`,{children:r.fromName}),` napját `,W(`strong`,{children:r.toName}),` veszi át: `,NpCsereNap(r.day,r.job)]}),r.returnDay&&W(`p`,{children:[`Cserébe `,W(`strong`,{children:r.fromName}),` dolgozik `,W(`strong`,{children:r.toName}),` helyett: `,NpCsereNap(r.returnDay,r.returnJob)]}),r.note&&W(`p`,{class:`hint`,children:[`„`,r.note,`”`]}),W(`p`,{class:`swap-status`,children:NpCsereAllapot[r.status]??r.status}),W(`div`,{class:`swap-buttons`,children:[admin&&r.status===`waiting`&&W(`button`,{type:`button`,class:`button primary`,disabled:busy,onClick:()=>act(`/admin/swaps/${r.id}/approve`),children:`Jóváhagyom`}),admin&&(r.status===`waiting`||r.status===`asked`)&&W(`button`,{type:`button`,class:`button outline`,disabled:busy,onClick:()=>act(`/admin/swaps/${r.id}/reject`),children:`Elutasítom`}),!admin&&r.forMe&&r.status===`asked`&&W(`button`,{type:`button`,class:`button primary`,disabled:busy,onClick:()=>act(`/swaps/${r.id}/accept`),children:`Elvállalom`}),r.forMe&&(r.status===`asked`||r.status===`waiting`)&&W(`button`,{type:`button`,class:`button outline`,disabled:busy,onClick:()=>act(`/swaps/${r.id}/decline`),children:r.status===`asked`?`Nem vállalom`:`Mégsem vállalom`}),r.mine&&(r.status===`asked`||r.status===`waiting`)&&W(`button`,{type:`button`,class:`button quiet`,disabled:busy,onClick:()=>act(`/swaps/${r.id}/cancel`),children:`Visszavonom`})]})]},r.id)}\nfunction NpCsereUj(e){let{shifts,send,busy}=e,free=shifts.filter(s=>!s.pending),[d,setD]=F(``),[u,setU]=F(``),[rd,setRd]=F(``),[n,setN]=F(``),shift=free.find(s=>s.day===d),cand=shift?.candidates.find(c=>c.id===u);if(shifts.length===0)return W(`p`,{class:`hint`,children:`Most nincs olyan jövőbeli napod a jóváhagyott beosztásban, amit átadhatnál.`});if(free.length===0)return W(`p`,{class:`hint`,children:`Minden napodra van már folyamatban lévő kérésed.`});return W(`form`,{class:`swap-form`,onSubmit:ev=>{ev.preventDefault();send({day:d,toUserId:u,returnDay:rd,note:n}).then(ok=>{ok&&(setD(``),setU(``),setRd(``),setN(``))})},children:[W(J,{label:`Melyik napodat adnád át?`,children:W(`select`,{value:d,required:!0,onChange:ev=>{setD(ev.currentTarget.value);setU(``);setRd(``)},children:[W(`option`,{value:``,children:`Válassz napot`}),free.map(s=>W(`option`,{value:s.day,children:`${X(s.day)}, ${Z(s.day)} (${s.job})`},s.day))]})}),shift&&(shift.candidates.length===0?W(`p`,{class:`hint`,children:`Erre a napra most senki nem tud beugrani (vagy már dolgozik, vagy nem ez a munkája).`}):W(J,{label:`Kinek adnád át?`,hint:`Csak azok látszanak, akik aznap szabadok és tudják ezt a munkát.`,children:W(`select`,{value:u,required:!0,onChange:ev=>{setU(ev.currentTarget.value);setRd(``)},children:[W(`option`,{value:``,children:`Válassz kollégát`}),shift.candidates.map(c=>W(`option`,{value:c.id,children:c.name},c.id))]})})),cand&&W(J,{label:`Cserébe elvállalod az egyik napját?`,hint:`Nem kötelező. Ha nem választasz, ő egyszerűen átveszi a napodat.`,children:W(`select`,{value:rd,onChange:ev=>setRd(ev.currentTarget.value),children:[W(`option`,{value:``,children:`Nem, csak átadom a napot`}),cand.returnDays.map(r=>W(`option`,{value:r.day,children:`${X(r.day)}, ${Z(r.day)} (${r.job})`},r.day))]})}),cand&&W(J,{label:`Üzenet (nem kötelező)`,children:W(`input`,{value:n,maxLength:300,onInput:ev=>setN(ev.currentTarget.value),placeholder:`pl. orvoshoz megyek`})}),W(`button`,{type:`submit`,class:`button primary`,disabled:busy||!cand,children:busy?`Küldés…`:`Kérés elküldése`})]})}\nfunction NpCsere(e){let{data:t,setData:n,error:r,load:i}=$(`/swaps`),{busy:a,error:o,run:s}=q(),[m,setM]=F(``),act=(path,body)=>{let ok=!1;return s(async()=>{setM(``);n(await H(path,{method:`POST`,body:body??{}}));ok=!0}).then(()=>ok)};if(!t)return r?W(K,{text:r}):W(`p`,{class:`hint`,children:`Betöltés…`});let open=x=>x.status===`asked`||x.status===`waiting`,forMe=t.requests.filter(x=>x.forMe&&x.status===`asked`),waiting=t.requests.filter(x=>x.status===`waiting`),asked=t.requests.filter(x=>x.status===`asked`&&!x.forMe),mine=t.requests.filter(x=>open(x)&&!forMe.includes(x)&&!(t.admin&&waiting.includes(x))&&!(t.admin&&asked.includes(x))),done=t.requests.filter(x=>!open(x)),list=(items)=>W(`ul`,{class:`swap-list`,children:items.map(x=>W(NpCsereSor,{r:x,act,busy:a,admin:t.admin}))});return W(y,{children:[W(`div`,{children:[W(`h1`,{children:`Műszakcsere`}),W(`p`,{class:`hint`,children:t.admin?`Ha két dolgozó megegyezett egy cseréről, itt egy gombbal jóváhagyod, és a beosztás magától átíródik.`:`Ha nem érsz rá egy beosztott napodon, itt átadhatod egy kollégának. Ha ő elfogadja, a tulajdonos jóváhagyja, és a beosztás magától átíródik.`})]}),W(K,{text:o}),W(K,{text:m,kind:`ok`}),t.admin&&W(`section`,{children:[W(`h2`,{children:`Jóváhagyásra vár`}),waiting.length?list(waiting):W(`p`,{class:`hint`,children:`Most nincs jóváhagyásra váró csere.`}),asked.length>0&&W(y,{children:[W(`h2`,{children:`Még a kollégára vár`}),list(asked)]})]}),forMe.length>0&&W(`section`,{children:[W(`h2`,{children:`Tőled kérik`}),list(forMe)]}),(!t.admin||t.shifts.length>0)&&W(`section`,{children:[W(`h2`,{children:`Cserét kérek`}),W(NpCsereUj,{shifts:t.shifts,busy:a,send:b=>act(`/swaps`,b).then(ok=>(ok&&setM(`Elküldtük a kérést. Ha a kolléga elfogadja, a tulajdonos hagyja jóvá.`),ok))})]}),mine.length>0&&W(`section`,{children:[W(`h2`,{children:`Folyamatban lévő kéréseid`}),list(mine)]}),done.length>0&&W(`section`,{children:[W(`h2`,{children:`Az elmúlt két hét lezárt kérései`}),list(done)]})]})}\nfunction NpCsereJelzo(e){let[t,n]=F(null);I(()=>{H(`/swaps/count`).then(n,()=>void 0)},[e.page]);return t&&t.count>0&&e.page!==`csere`?W(`p`,{class:`notice`,children:[t.admin?`${t.count} műszakcsere vár a jóváhagyásodra. `:`Egy kolléga cserét kér tőled. `,W(`a`,{href:`#/csere`,children:`Megnézem`})]}):null}\nvar Wn=document.querySelector(`#app`);"],
+	["{id:`mikor`,label:`Mikor dolgoznál?`},{id:`teendok`,label:`Teendők`},", "{id:`mikor`,label:`Mikor dolgoznál?`},{id:`teendok`,label:`Teendők`},{id:`csere`,label:`Csere`},"],
+	["{id:`mikor`,label:`Mikor dolgoznál?`},{id:`kereset`,label:`Kereset`},", "{id:`mikor`,label:`Mikor dolgoznál?`},{id:`csere`,label:`Csere`},{id:`kereset`,label:`Kereset`},"],
+	["h===`profil`&&W(Qe,", "h===`csere`&&W(NpCsere,{admin:p}),h===`profil`&&W(Qe,"],
+	["h===`csapat`&&W(Bn,{selected:a})", "W(NpCsereJelzo,{page:h}),h===`csapat`&&W(Bn,{selected:a})"]
+];
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
-var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}";
+var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
@@ -1569,7 +1757,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_4]) body = body.replace(from, () => to);
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
