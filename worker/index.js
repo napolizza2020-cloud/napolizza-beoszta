@@ -196,25 +196,40 @@ async function usernameGuard(work) {
 	}
 }
 /** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
+async function withLevel(db, profile) {
+	return {
+		...profile,
+		pizzaLevel: profile.isPizzaiolo ? (await readLevels(db)).get(profile.id) ?? null : null
+	};
+}
 var employees = new Hono().get("/", async (c) => {
 	const { results } = await c.env.DB.prepare("SELECT * FROM users WHERE role = 'employee'").all();
 	const collator = new Intl.Collator("hu");
-	return c.json(results.map(toProfile).toSorted((a, b) => collator.compare(a.name, b.name)));
+	const levels = await readLevels(c.env.DB);
+	return c.json(results.map(toProfile).map((profile) => ({
+		...profile,
+		pizzaLevel: profile.isPizzaiolo ? levels.get(profile.id) ?? null : null
+	})).toSorted((a, b) => collator.compare(a.name, b.name)));
 }).post("/", async (c) => {
 	const body = await readBody(c);
 	const input = parseEmployee(body);
+	const level = parseLevel(body["pizzaLevel"]);
 	const password = parseNewPassword(text(body, "password"), input.username);
 	const id = crypto.randomUUID();
 	await usernameGuard(c.env.DB.prepare(`INSERT INTO users (id, name, username, role, password_hash, must_change_password,
 					is_pizzaiolo, is_pultos, pay_type, long_day_rate, short_day_rate, hourly_rate, created_at)
 				 VALUES (?, ?, ?, 'employee', ?, 1, ?, ?, ?, ?, ?, ?, ?)`).bind(id, input.name, input.username, await hashPassword(password), Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, Date.now()).run());
-	return c.json(toProfile(await findEmployee(c.env.DB, id)), 201);
+	if (level !== null) await saveLevel(c.env.DB, id, level, input.isPizzaiolo);
+	return c.json(await withLevel(c.env.DB, toProfile(await findEmployee(c.env.DB, id))), 201);
 }).put("/:id", async (c) => {
 	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
-	const input = parseEmployee(await readBody(c));
+	const body = await readBody(c);
+	const input = parseEmployee(body);
+	const level = "pizzaLevel" in body ? parseLevel(body["pizzaLevel"]) : void 0;
 	await usernameGuard(c.env.DB.batch([c.env.DB.prepare(`UPDATE users SET name = ?, username = ?, is_pizzaiolo = ?, is_pultos = ?, pay_type = ?,
 					long_day_rate = ?, short_day_rate = ?, hourly_rate = ? WHERE id = ?`).bind(input.name, input.username, Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, id), updateMonthRates(c.env.DB, id)]));
-	return c.json(toProfile(await findEmployee(c.env.DB, id)));
+	if (level !== void 0) await saveLevel(c.env.DB, id, level, input.isPizzaiolo);
+	return c.json(await withLevel(c.env.DB, toProfile(await findEmployee(c.env.DB, id))));
 }).post("/:id/password", async (c) => {
 	const user = await findEmployee(c.env.DB, c.req.param("id"));
 	const hash = await hashPassword(parseNewPassword(text(await readBody(c), "password"), user.username));
@@ -231,11 +246,11 @@ var employees = new Hono().get("/", async (c) => {
 		c.env.DB.prepare("DELETE FROM assignments WHERE user_id = ? AND day >= ?").bind(id, today()),
 		c.env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id)
 	]);
-	return c.json(toProfile(await findEmployee(c.env.DB, id)));
+	return c.json(await withLevel(c.env.DB, toProfile(await findEmployee(c.env.DB, id))));
 }).post("/:id/restore", async (c) => {
 	const { id } = await findEmployee(c.env.DB, c.req.param("id"));
 	await c.env.DB.prepare("UPDATE users SET archived_at = NULL WHERE id = ?").bind(id).run();
-	return c.json(toProfile(await findEmployee(c.env.DB, id)));
+	return c.json(await withLevel(c.env.DB, toProfile(await findEmployee(c.env.DB, id))));
 });
 // src/lib/opening.ts
 async function readOpening(db) {
@@ -1270,6 +1285,39 @@ var teamPay = new Hono().put("/hours", async (c) => {
 						adjustment = excluded.adjustment, note = excluded.note`).bind(user.id, day, Number(absent), hours, adjustment, note).run() : c.env.DB.prepare("DELETE FROM work_changes WHERE user_id = ? AND day = ?").bind(user.id, day).run());
 	return c.json(await readTeam(c.env.DB, month));
 });
+// src/lib/levels.ts
+/** Pizzás szint (P1 leggyengébb, P3 legjobb). Külön táblában, hogy a users táblát ne kelljen átépíteni. */
+var LEVEL_SCHEMA = `CREATE TABLE IF NOT EXISTS pizza_levels (
+	user_id TEXT PRIMARY KEY REFERENCES users (id),
+	level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 3)
+)`;
+async function readLevels(db) {
+	try {
+		const { results } = await db.prepare("SELECT user_id, level FROM pizza_levels").all();
+		return new Map(results.map((row) => [row.user_id, row.level]));
+	} catch (error) {
+		if (error instanceof Error && error.message.includes("no such table")) return /* @__PURE__ */ new Map();
+		throw error;
+	}
+}
+function parseLevel(value) {
+	if (value === null || value === void 0 || value === "") return null;
+	return value === 1 || value === 2 || value === 3 ? value : fail("A pizzás szint P1, P2 vagy P3 lehet.");
+}
+async function saveLevel(db, userId, level, isPizzaiolo) {
+	await db.prepare(LEVEL_SCHEMA).run();
+	await (level !== null && isPizzaiolo ? db.prepare(`INSERT INTO pizza_levels (user_id, level) VALUES (?, ?)
+			 ON CONFLICT (user_id) DO UPDATE SET level = excluded.level`).bind(userId, level).run() : db.prepare("DELETE FROM pizza_levels WHERE user_id = ?").bind(userId).run());
+}
+/**
+* Hosszú napon lehetőleg P3, rövid napon legalább P2 legyen a (teljes napos) pizzaiolo.
+* Ha aznap senki ilyen nem ér rá, a legjobb elérhető számít. Akinek nincs szint megadva, P2-nek számít.
+*/
+var LEVEL_TARGET = {
+	long: 3,
+	short: 2
+};
+var DEFAULT_LEVEL = 2;
 // src/lib/propose.ts
 var LONG_WEIGHT = 2;
 /** Minél egyenetlenebb a terhelés, annál nagyobb; ezt csökkentjük. */
@@ -1305,7 +1353,25 @@ function seat(people, day) {
 * 2. Ezután addig ad át napokat (akár több emberen keresztül), amíg a terhelés egyenletesebb lesz.
 *    Az átadás a betöltött helyek számát nem csökkenti.
 */
+/** Mint a seat, de ha a napnak kell erős pizzaiolo (minLevel), egy ilyen ember biztosan pizzaiolo lesz. */
+function seatLevel(people, day) {
+	if (!day.minLevel || day.needPizzaiolo < 1) return seat(people, day);
+	for (const strong of people) {
+		if (!strong.isPizzaiolo || strong.afternoonOnly?.has(day.day) || (strong.level ?? DEFAULT_LEVEL) < day.minLevel) continue;
+		const rest = seat(people.filter((person) => person !== strong), {
+			...day,
+			needPizzaiolo: day.needPizzaiolo - 1
+		});
+		if (rest) return new Map([[strong, "pizzaiolo"], ...rest]);
+	}
+	return null;
+}
 function propose(days, people) {
+	for (const day of days) {
+		const best = Math.max(0, ...people.filter((person) => person.isPizzaiolo && person.available.has(day.day)).map((person) => person.level ?? DEFAULT_LEVEL));
+		day.minLevel = day.ownerPizzaiolo ? 0 : Math.min(LEVEL_TARGET[day.kind] ?? 0, best);
+	}
+	const strong = (person, day) => person.isPizzaiolo && person.available.has(day.day) && (person.level ?? DEFAULT_LEVEL) >= day.minLevel;
 	const loads = new Map(people.map((person) => [person, { ...person.fixed }]));
 	const loadOf = (person) => loads.get(person) ?? {
 		long: 0,
@@ -1323,8 +1389,10 @@ function propose(days, people) {
 	const spare = (day) => candidates(day).length - day.needPizzaiolo - day.needPultos - (day.needDelutanos ?? 0) - (day.kind === "long" ? .5 : 0);
 	for (const day of days.toSorted((a, b) => spare(a) - spare(b))) {
 		const team = [];
-		const order = candidates(day).toSorted((a, b) => costWith(a, day.kind, 1) - costWith(b, day.kind, 1));
-		for (const person of order) if (seat([...team, person], day)) team.push(person);
+		const sorted = candidates(day).toSorted((a, b) => costWith(a, day.kind, 1) - costWith(b, day.kind, 1));
+		const first = day.minLevel ? sorted.find((person) => strong(person, day)) : void 0;
+		const order = first ? [first, ...sorted.filter((person) => person !== first)] : sorted;
+		for (const person of order) if (seatLevel([...team, person], day)) team.push(person);
 		for (const person of team) loadOf(person)[day.kind] += 1;
 		teams.set(day, team);
 	}
@@ -1332,7 +1400,7 @@ function propose(days, people) {
 	/** Keres egy napot, amelyet "from" átadhat "to"-nak. */
 	const findHandover = (from, to, kind) => days.find((day) => {
 		const team = teams.get(day) ?? [];
-		return day.kind === kind && (to.available.has(day.day) || to.afternoonOnly?.has(day.day)) && team.includes(from) && !team.includes(to) && seat(swap(team, from, to), day) !== null;
+		return day.kind === kind && (to.available.has(day.day) || to.afternoonOnly?.has(day.day)) && team.includes(from) && !team.includes(to) && seatLevel(swap(team, from, to), day) !== null;
 	});
 	/** Átad egy napot "start"-tól a legrövidebb láncon valakinek, akivel egyenletesebb lesz. */
 	const balanceFrom = (start, kind) => {
@@ -1364,7 +1432,7 @@ function propose(days, people) {
 	};
 	let improved = true;
 	while (improved) improved = people.some((person) => balanceFrom(person, "long") || balanceFrom(person, "short"));
-	return new Map(days.map((day) => [day.day, [...seat(teams.get(day) ?? [], day) ?? []].map(([person, job]) => ({
+	return new Map(days.map((day) => [day.day, [...seatLevel(teams.get(day) ?? [], day) ?? seat(teams.get(day) ?? [], day) ?? []].map(([person, job]) => ({
 		userId: person.id,
 		job
 	}))]));
@@ -1431,6 +1499,7 @@ async function readDraft(db, month, me) {
 		inMonth(`SELECT * FROM availability WHERE ${IN_MONTH}`)
 	]);
 	const { results: users } = await db.prepare("SELECT * FROM users").all();
+	const levels = await readLevels(db);
 	const overrideOf = new Map(overrides.map((row) => [row.day, row]));
 	const assigned = groupByDay(draft);
 	const days = daysIn(month).map((day) => {
@@ -1468,6 +1537,7 @@ async function readDraft(db, month, me) {
 			name: user.name,
 			isPizzaiolo: user.is_pizzaiolo === 1,
 			isPultos: user.is_pultos === 1,
+			pizzaLevel: user.is_pizzaiolo === 1 ? levels.get(user.id) ?? null : null,
 			archived: user.archived_at !== null,
 			owner: user.role === "admin",
 			days: marksOf.get(user.id) ?? {}
@@ -1554,11 +1624,13 @@ var draftSchedule = new Hono().put("/staffing", async (c) => {
 		...day,
 		needPizzaiolo: left(day, "pizzaiolo", day.needPizzaiolo),
 		needPultos: left(day, "pultos", day.needPultos),
-		needDelutanos: left(day, "délutános", day.needDelutanos ?? 0)
+		needDelutanos: left(day, "délutános", day.needDelutanos ?? 0),
+		ownerPizzaiolo: ownersOn(day).some((item) => item.job === "pizzaiolo")
 	})), draft.people.filter((person) => !person.archived && !person.owner).map((person) => ({
 		id: person.id,
 		isPizzaiolo: person.isPizzaiolo,
 		isPultos: person.isPultos,
+		level: person.pizzaLevel ?? void 0,
 		available: new Set(Object.keys(person.days).filter((day) => person.days[day] === "yes")),
 		afternoonOnly: new Set(Object.keys(person.days).filter((day) => person.days[day] === "afternoon")),
 		fixed: {
@@ -2665,12 +2737,14 @@ var CSS_KEZDO = ".kezdo-ma,.kezdo-kell{display:grid;gap:.5rem}.kezdo-ma p,.kezdo
 /** Műszak indítása / befejezése a kezdőlapon, késés, korai távozás és túlóra a keresetnél. */
 var FRONT_PATCHES_MUSZAK = [["var Wn=document.querySelector(`#app`);", "function NpPerc(m){let h=Math.floor(m/60),p=m%60;return h>0?`${h} óra${p>0?` ${p} perc`:``}`:`${p} perc`}\nasync function NpHely(){if(!(`geolocation`in navigator))throw Error(`Ez a telefon vagy böngésző nem tudja megmondani a helyedet.`);return await new Promise((ok,no)=>navigator.geolocation.getCurrentPosition(p=>ok({lat:p.coords.latitude,lng:p.coords.longitude,accuracy:p.coords.accuracy}),e=>no(Error(e.code===1?`Nem engedélyezted, hogy az app lássa a helyedet. Engedélyezd a telefon beállításaiban (iPhone-on: Beállítások › Adatvédelem › Helymeghatározás), majd próbáld újra.`:`Nem sikerült megállapítani a helyedet. Kapcsold be a helymeghatározást, és próbáld újra.`)),{enableHighAccuracy:!0,timeout:2e4,maximumAge:0}))}\nfunction NpMuszakSorok(r){return[W(`p`,{children:[`Elkezdted: `,W(`strong`,{children:r.in}),r.late>0?W(`span`,{class:`pay-keses`,children:[` · késés: `,NpPerc(r.late)]}):r.planFrom?` · időben`:null]}),r.out?W(`p`,{children:[`Befejezted: `,W(`strong`,{children:r.out}),r.early>0&&W(`span`,{class:`pay-keses`,children:[` · korai távozás: `,NpPerc(r.early)]}),r.overtime>0&&W(`span`,{class:`pay-tulora`,children:[` · túlóra: `,NpPerc(r.overtime),`, hozzáadjuk a keresetedhez`]}),r.remote&&W(`span`,{class:`hint`,children:` · nem a pizzériában zártad le, túlóra nem számít`})]}):null]}\nfunction NpMuszak(e){let{c:c,sd:sd}=e,r=c.record,[cf,scf]=F(null),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),\nstart=()=>void run(async()=>{sok(``);let p=await NpHely();sd(await H(`/clock/start`,{method:`POST`,body:p}));sok(`Elindítottad a műszakot. Jó munkát!`)}),\nend=rm=>void run(async()=>{sok(``);let p=null;if(!rm){try{p=await NpHely()}catch(x){scf({err:x.message});return}}let d=await H(`/clock/end`,{method:`POST`,body:{...(p??{}),remote:!!rm}});if(d.confirm){scf(d.confirm);return}scf(null);sd(d);sok(`Befejezted a műszakot. Köszönjük!`)});\nif(!r&&!c.placeSet)return null;\nreturn W(`div`,{class:`kezdo-muszak`,children:[r&&r.day!==R()&&W(`p`,{class:`hint`,children:`Tegnapi műszak:`}),r&&NpMuszakSorok(r),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),\n!r&&W(`button`,{type:`button`,class:`button primary kezdo-nagy`,disabled:b,onClick:start,children:b?`Hely ellenőrzése…`:`Műszak indítása`}),\n!r&&W(`p`,{class:`hint`,children:`Amikor megérkeztél, nyomd meg. A telefon egyszer megnézi, hogy a pizzériában vagy-e.`}),\nr&&r.open&&!cf&&W(`button`,{type:`button`,class:`button primary kezdo-nagy`,disabled:b,onClick:()=>end(!1),children:b?`Hely ellenőrzése…`:`Műszak befejezése`}),\ncf&&W(`div`,{class:`notice`,children:[W(`p`,{children:cf.err?`${cf.err} Lezárod hely nélkül?`:`Most kb. ${cf.distance} m-re vagy a pizzériától. Lezárod így is?`}),W(`p`,{class:`hint`,children:`Ha nem a pizzériában zárod le, a túlórát nem számolja a program.`}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button primary`,disabled:b,onClick:()=>end(!0),children:`Igen, lezárom`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>scf(null),children:`Mégse`})]})]})]})}\nfunction NpMuszakRovid(m){return[`érkezett ${m.in}`,m.late>0?`, késés ${NpPerc(m.late)}`:``,m.out?`, elment ${m.out}`:``,m.early>0?`, korán ment el (${NpPerc(m.early)})`:``,m.overtime>0?`, túlóra ${NpPerc(m.overtime)}`:``,m.remote?`, nem a pizzériában zárta le`:``].join(``)}\nfunction NpHelyBeall(e){let{place:p,sd:sd}=e,[rad,srad]=F(String(p?.radius??50)),[co,sco]=F(``),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),\nsave=(h,msg)=>void run(async()=>{sok(``);let x=await h();sd(await H(`/admin/clock/place`,{method:`PUT`,body:{...x,radius:Math.round(Number(rad))}}));sok(msg(x))}),\nkezi=async()=>{let m=co.replace(/\\s/g,``).match(/^(-?\\d{1,2}(?:\\.\\d+)?),(-?\\d{1,3}(?:\\.\\d+)?)$/);if(!m)throw Error(`Így írd be: 47.4979, 19.0402 (szélesség, hosszúság, ponttal).`);return{lat:Number(m[1]),lng:Number(m[2]),accuracy:0}};\nreturn W(`details`,{class:`np-hely`,open:!p,children:[W(`summary`,{children:p?`Műszak indítása: a pizzéria helye beállítva (${p.radius} m-en belül)`:`Műszak indítása: állítsd be a pizzéria helyét`}),W(`div`,{class:`np-egyeb-tartalom`,children:[\nW(`p`,{class:`hint`,children:`A dolgozók itt, a kezdőlapon nyomják meg a „Műszak indítása” gombot, amikor megérkeztek, és a „Műszak befejezése” gombot, amikor elmennek. A telefon csak ekkor nézi meg egyszer a helyüket, és csak a pizzéria közelében enged. A késést és a korai távozást látod, de nem vonjuk le. A zárás utáni túlórát (legfeljebb 40 percet) arányosan hozzáadjuk a keresethez, külön feltüntetve. Ha valaki nem zárja le a műszakot, nem számolunk túlórát.`}),\np&&W(`p`,{children:[W(`a`,{href:`https://www.google.com/maps?q=${p.lat},${p.lng}`,target:`_blank`,rel:`noreferrer`,children:`Megnézem a térképen, hova van állítva`})]}),\nW(J,{label:`Milyen közel kell lenniük? (méter)`,hint:`Az 50 méter általában jó. Ha bent a pizzériában nem engedi, emeld meg.`,children:W(`input`,{type:`number`,min:20,max:500,step:10,value:rad,onInput:x=>srad(x.currentTarget.value)})}),\nW(K,{text:er}),W(K,{text:ok,kind:`ok`}),\nW(`button`,{type:`button`,class:`button primary`,disabled:b,onClick:()=>save(NpHely,x=>`Elmentettem a pizzéria helyét (a telefon pontossága kb. ${Math.round(x.accuracy)} m volt).`),children:b?`Mentés…`:`Most a pizzériában vagyok, ez a hely`}),\nW(J,{label:`Vagy írd be a koordinátát`,hint:`Google Térképen nyomd hosszan a pizzériát, és másold ide a megjelenő két számot.`,children:W(`input`,{type:`text`,inputMode:`decimal`,value:co,placeholder:`47.4979, 19.0402`,onInput:x=>sco(x.currentTarget.value)})}),\nW(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button outline`,disabled:b||!co.trim(),onClick:()=>save(kezi,()=>`Elmentettem a pizzéria helyét.`),children:`Koordináta mentése`}),p&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>save(async()=>({lat:p.lat,lng:p.lng,accuracy:0}),()=>`Elmentettem a távolságot.`),children:`Csak a távolságot mentem`})]})]})]})}\nfunction NpMunkaido(e){if(!e.clockIn)return[];let s=(c,t)=>W(`span`,{class:`pay-note ${c}`,children:t});return[s(``,`Érkezett ${e.clockIn}${e.clockOut?`, elment ${e.clockOut}`:`, a műszakot nem zárta le, ezért túlóra nem számít`}`),e.lateMinutes>0&&s(`pay-keses`,`Késés: ${NpPerc(e.lateMinutes)} (nincs levonva)`),e.earlyMinutes>0&&s(`pay-keses`,`Korai távozás: ${NpPerc(e.earlyMinutes)} (nincs levonva)`),e.overtimeMinutes>0&&s(`pay-tulora`,`Túlóra: ${NpPerc(e.overtimeMinutes)}, +${G(e.overtimePay)} (benne van az összegben)`),e.clockRemote&&s(``,`Nem a pizzériában zárta le, ezért túlóra nem számít.`)]}\nvar Wn=document.querySelector(`#app`);"], ["mySickToday?W(`div`,{class:`notice`,children:[W(`p`,{children:[`Jelezted, hogy beteg vagy. `", "!mySickToday&&W(NpMuszak,{c:t.clock,sd:sd}),mySickToday?W(`div`,{class:`notice`,children:[W(`p`,{children:[`Jelezted, hogy beteg vagy. `"], ["mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma nem dolgozol`}),", "mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma nem dolgozol`}),t.clock?.record?.open&&W(NpMuszak,{c:t.clock,sd:sd}),"], ["m.sick&&W(`span`,{class:`kezdo-beteg`,children:` beteg, helyettest keresünk`})]})", "m.sick&&W(`span`,{class:`kezdo-beteg`,children:` beteg, helyettest keresünk`}),!m.sick&&t.clock?.placeSet&&W(`span`,{class:`hint kezdo-ora`,children:m.clock?NpMuszakRovid(m.clock):`még nem indította el a műszakot`})]})"], ["),mai,teendo.length>0&&", "),mai,adm&&W(NpHelyBeall,{place:t.clock?.place,sd:sd},JSON.stringify(t.clock?.place??null)),teendo.length>0&&"], ["e.note&&W(`span`,{class:`pay-note`,children:e.note})]})]})}", "e.note&&W(`span`,{class:`pay-note`,children:e.note}),...NpMunkaido(e)]})]})}"], ["e.total-e.adjustments]]", "e.total-e.adjustments-(e.overtimePay??0)]]"], ["e.adjustments!==0&&W(`div`,{children:[W(`dt`,{children:`Pótlék és levonás`})", "(e.overtimePay??0)>0&&W(`div`,{children:[W(`dt`,{children:`Túlóra (${NpPerc(e.overtimeMinutes)})`}),W(`dd`,{children:G(e.overtimePay)})]}),(e.lateMinutes??0)>0&&W(`div`,{children:[W(`dt`,{children:`Késés: ${e.lateCount} alkalom, összesen`}),W(`dd`,{children:[NpPerc(e.lateMinutes),` (nincs levonva)`]})]}),(e.earlyMinutes??0)>0&&W(`div`,{children:[W(`dt`,{children:`Korai távozás: ${e.earlyCount} alkalom, összesen`}),W(`dd`,{children:[NpPerc(e.earlyMinutes),` (nincs levonva)`]})]}),e.adjustments!==0&&W(`div`,{children:[W(`dt`,{children:`Pótlék és levonás`})"], ["return e.hours===null?t:`${t}, ${Vt(e.hours)}`}function $t(", "e.hours!==null&&(t+=`, ${Vt(e.hours)}`);(e.overtimeMinutes??0)>0&&(t+=`, túlóra ${NpPerc(e.overtimeMinutes)}`);(e.lateCount??0)>0&&(t+=`, ${e.lateCount}× késett`);(e.earlyCount??0)>0&&(t+=`, ${e.earlyCount}× korán ment el`);return t}function $t("]];
 var CSS_MUSZAK = ".kezdo-muszak{display:grid;gap:.5rem;margin-top:.25rem}.kezdo-ma .kezdo-nagy{width:100%;max-width:none;min-height:3.5rem;font-size:1.125rem}.pay-keses{color:var(--paradicsom)}.pay-note.pay-keses{color:var(--paradicsom)}.pay-tulora,.pay-note.pay-tulora{color:#2f6b2f;font-weight:600}.kezdo-ora{display:block;font-size:.875rem}.np-hely{border:1px solid var(--vonal);border-radius:6px;padding:.5rem .75rem}.np-hely summary{cursor:pointer;font-weight:600}.np-hely .button{width:auto}.np-hely[open] summary{margin-bottom:.25rem}";
+var FRONT_PATCHES_SZINT = [["[f,p]=F(t?.payType??`daily`)", "[f,p]=F(t?.payType??`daily`),[NpSz,NpSzS]=F(t?.pizzaLevel??null)"], ["isPultos:u,payType:f,", "isPultos:u,pizzaLevel:c?NpSz:null,payType:f,"], ["W(`span`,{class:`hint`,children:`Ha mindkettőt tudja, jelöld be mindkettőt.`})]})", "W(`span`,{class:`hint`,children:`Ha mindkettőt tudja, jelöld be mindkettőt.`})]}),c&&W(NpSzintValaszto,{value:NpSz,onValue:NpSzS})"], ["e.isPizzaiolo&&W(`span`,{class:`job job-pizzaiolo`,children:`pizzaiolo`}),e.isPultos&&W(`span`,{class:`job job-pultos`,children:`pultos`})]}),W(`span`,{class:`person-pay`", "e.isPizzaiolo&&W(`span`,{class:`job job-pizzaiolo`,children:`pizzaiolo`}),e.isPizzaiolo&&e.pizzaLevel&&NpSzintJel(e.pizzaLevel),e.isPultos&&W(`span`,{class:`job job-pultos`,children:`pultos`})]}),W(`span`,{class:`person-pay`"], [".toSorted((e,t)=>i(e)-i(t))", ".toSorted((e,t)=>i(e)-i(t)||(o===`pultos`?0:(t.pizzaLevel??0)-(e.pizzaLevel??0)))"], ["W(`span`,{class:`pick-name`,children:n.name})", "W(`span`,{class:`pick-name`,children:[n.name,o!==`pultos`&&n.pizzaLevel?[` `,NpSzintJel(n.pizzaLevel)]:null]})"], ["var Wn=document.querySelector(`#app`);", "function NpSzintJel(l){return W(`span`,{class:`np-szint np-szint-${l}`,title:`Pizzás szint: P${l}`,children:`P${l}`})}\nfunction NpSzintValaszto(e){let{value:v,onValue:set}=e;return W(`fieldset`,{children:[W(`legend`,{children:`Pizzás szint`}),W(`div`,{class:`choices`,children:[[null,`Nincs megadva`],[1,`P1`],[2,`P2`],[3,`P3`]].map(([l,t])=>W(`label`,{children:[W(`input`,{type:`radio`,name:`pizzaLevel`,checked:v===l,onChange:()=>set(l)}),W(`span`,{children:t})]},t))}),W(`span`,{class:`hint`,children:`P3 a legjobb, P1 a leggyengébb. A javaslat hosszú napokra (péntek, szombat, vasárnap) lehetőleg P3-at tesz, rövid napra legalább P2-t, és P1-et csak akkor oszt be egyedül, ha senki jobb nem ér rá. Akinél nincs megadva, P2-nek számít.`})]})}\nvar Wn=document.querySelector(`#app`);"]];
+var CSS_SZINT = ".np-szint{display:inline-block;margin-left:.25rem;padding:0 .4rem;border-radius:999px;font-size:.75rem;font-weight:700;line-height:1.5;vertical-align:middle;border:1px solid currentColor}.np-szint-1{color:#7a4b00;background:#fde9c4}.np-szint-2{color:#1f5a8a;background:#e2eef8}.np-szint-3{color:#2f6b2f;background:#e3f1df}";
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -2681,7 +2755,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
