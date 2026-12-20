@@ -1341,6 +1341,7 @@ var draftSchedule = new Hono().put("/staffing", async (c) => {
 		day,
 		kind
 	}));
+	const approvedBefore = await c.env.DB.prepare("SELECT 1 FROM approved_months WHERE month = ?").bind(month).first();
 	await c.env.DB.batch([
 		c.env.DB.prepare(`DELETE FROM approved_assignments WHERE ${IN_MONTH}`).bind(month),
 		c.env.DB.prepare(`DELETE FROM approved_days WHERE ${IN_MONTH}`).bind(month),
@@ -1352,6 +1353,7 @@ var draftSchedule = new Hono().put("/staffing", async (c) => {
 				 ON CONFLICT (month) DO UPDATE SET approved_at = excluded.approved_at`).bind(month, Date.now()),
 		saveMonthRates(c.env.DB, month)
 	]);
+	if (month >= today().slice(0, 7)) notifyLater(c, () => notifySchedule(c.env.DB, month, approvedBefore !== null));
 	return c.json(await readDraft(c.env.DB, month, c.get("user").id));
 });
 /** A jóváhagyott beosztás, minden bejelentkezett felhasználónak. Béradat nincs benne. */
@@ -1612,6 +1614,7 @@ var swaps = new Hono().get("/", async (c) => c.json(await readSwaps(c.env.DB, c.
 	if (await c.env.DB.prepare(`SELECT 1 FROM swap_requests WHERE ${SWAP_OPEN} AND from_user = ? AND day = ?`).bind(user.id, day).first()) fail("Erre a napra már van folyamatban lévő cserekérésed.");
 	const now = Date.now();
 	await c.env.DB.prepare("INSERT INTO swap_requests (id, day, from_user, to_user, return_day, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'asked', ?, ?)").bind(crypto.randomUUID(), day, user.id, toUser, returnDay, note, now, now).run();
+	notifyLater(c, () => notifySwap(c.env.DB, { day, from_user: user.id, to_user: toUser, return_day: returnDay }, "asked"));
 	return c.json(await readSwaps(c.env.DB, user));
 }).post("/:id/accept", async (c) => {
 	const user = c.get("user");
@@ -1620,12 +1623,14 @@ var swaps = new Hono().get("/", async (c) => c.json(await readSwaps(c.env.DB, c.
 	const [{ results: users }, byDay] = await Promise.all([c.env.DB.prepare("SELECT * FROM users").all(), readFutureShifts(c.env.DB)]);
 	checkSwap(byDay, users, swap);
 	await setSwapStatus(c.env.DB, swap.id, "asked", "waiting");
+	notifyLater(c, () => notifySwap(c.env.DB, swap, "accepted"));
 	return c.json(await readSwaps(c.env.DB, user));
 }).post("/:id/decline", async (c) => {
 	const user = c.get("user");
 	const swap = await findSwap(c.env.DB, c.req.param("id"));
 	if (swap.to_user !== user.id) fail("Ezt a kérést nem neked küldték.", 403);
 	await setSwapStatus(c.env.DB, swap.id, swap.status === "waiting" ? "waiting" : "asked", "declined");
+	notifyLater(c, () => notifySwap(c.env.DB, swap, "declined"));
 	return c.json(await readSwaps(c.env.DB, user));
 }).post("/:id/cancel", async (c) => {
 	const user = c.get("user");
@@ -1655,12 +1660,231 @@ var swapAdmin = new Hono().post("/:id/approve", async (c) => {
 		db.prepare(`UPDATE swap_requests SET status = 'cancelled', updated_at = ?1 WHERE ${SWAP_OPEN} AND id <> ?2
 				 AND (day IN (?3, ?4) OR return_day IN (?3, ?4)) AND (from_user IN (?5, ?6) OR to_user IN (?5, ?6))`).bind(Date.now(), swap.id, swap.day, swap.return_day ?? swap.day, swap.from_user, swap.to_user)
 	]);
+	notifyLater(c, () => notifySwap(db, swap, "approved"));
 	return c.json(await readSwaps(db, c.get("user")));
 }).post("/:id/reject", async (c) => {
 	const swap = await findSwap(c.env.DB, c.req.param("id"));
 	if (swap.status !== "waiting" && swap.status !== "asked") fail("Ez a kérés már le van zárva.", 409);
 	await setSwapStatus(c.env.DB, swap.id, swap.status, "rejected");
+	notifyLater(c, () => notifySwap(c.env.DB, swap, "rejected"));
 	return c.json(await readSwaps(c.env.DB, c.get("user")));
+});
+// src/push.ts – értesítés a telefonra (Web Push, VAPID + aes128gcm, RFC 8291/8292)
+var PUSH_SCHEMA = [
+	`CREATE TABLE IF NOT EXISTS push_config (id INTEGER PRIMARY KEY CHECK (id = 1), public_key TEXT NOT NULL, private_jwk TEXT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS push_subscriptions (
+	endpoint TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	p256dh TEXT NOT NULL,
+	auth TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+)`,
+	`CREATE INDEX IF NOT EXISTS push_subscriptions_user ON push_subscriptions (user_id)`,
+	`CREATE TABLE IF NOT EXISTS push_sent (key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)`
+];
+var PUSH_SUBJECT = "https://napolizza.beosztas.workers.dev";
+var pushTablesReady = false;
+async function ensurePushTables(db) {
+	if (pushTablesReady) return;
+	await db.batch(PUSH_SCHEMA.map((sql) => db.prepare(sql)));
+	pushTablesReady = true;
+}
+var enc = new TextEncoder();
+function b64u(bytes) {
+	let s = "";
+	for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+	return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function unb64u(text) {
+	const s = atob(text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4));
+	return Uint8Array.from(s, (ch) => ch.charCodeAt(0));
+}
+function concat(...parts) {
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+	let at = 0;
+	for (const p of parts) {
+		out.set(p, at);
+		at += p.length;
+	}
+	return out;
+}
+async function hmac(key, data) {
+	const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	return new Uint8Array(await crypto.subtle.sign("HMAC", k, data));
+}
+/** A program saját VAPID-kulcspárja; az első használatkor jön létre, és az adatbázisban marad. */
+async function vapidKeys(db) {
+	await ensurePushTables(db);
+	let row = await db.prepare("SELECT public_key, private_jwk FROM push_config WHERE id = 1").first();
+	if (!row) {
+		const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+		const publicKey = b64u(await crypto.subtle.exportKey("raw", pair.publicKey));
+		const privateJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
+		await db.prepare("INSERT OR IGNORE INTO push_config (id, public_key, private_jwk) VALUES (1, ?, ?)").bind(publicKey, privateJwk).run();
+		row = await db.prepare("SELECT public_key, private_jwk FROM push_config WHERE id = 1").first();
+	}
+	return row;
+}
+async function vapidHeader(keys, endpoint) {
+	const header = b64u(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+	const claims = b64u(enc.encode(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1e3) + 12 * 3600, sub: PUSH_SUBJECT })));
+	const key = await crypto.subtle.importKey("jwk", JSON.parse(keys.private_jwk), { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+	const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, enc.encode(`${header}.${claims}`));
+	return `vapid t=${header}.${claims}.${b64u(signature)}, k=${keys.public_key}`;
+}
+/** Az üzenet titkosítása a telefon kulcsával (RFC 8291, aes128gcm). */
+async function encryptPush(sub, payload) {
+	const uaPublic = unb64u(sub.p256dh);
+	const authSecret = unb64u(sub.auth);
+	const local = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+	const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", local.publicKey));
+	const uaKey = await crypto.subtle.importKey("raw", uaPublic, { name: "ECDH", namedCurve: "P-256" }, false, []);
+	const ecdh = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: uaKey }, local.privateKey, 256));
+	const prkKey = await hmac(authSecret, ecdh);
+	const ikm = await hmac(prkKey, concat(enc.encode("WebPush: info\0"), uaPublic, asPublic, new Uint8Array([1])));
+	const salt = crypto.getRandomValues(new Uint8Array(16));
+	const prk = await hmac(salt, ikm);
+	const cek = (await hmac(prk, concat(enc.encode("Content-Encoding: aes128gcm\0"), new Uint8Array([1])))).slice(0, 16);
+	const nonce = (await hmac(prk, concat(enc.encode("Content-Encoding: nonce\0"), new Uint8Array([1])))).slice(0, 12);
+	const aes = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+	const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, aes, concat(enc.encode(payload), new Uint8Array([2]))));
+	const head = new Uint8Array(21);
+	head.set(salt, 0);
+	new DataView(head.buffer).setUint32(16, 4096);
+	head[20] = asPublic.length;
+	return concat(head, asPublic, cipher);
+}
+/** Egy üzenet egy telefonra. Ha a telefon már nem fogadja (lejárt, letiltották), töröljük. */
+async function sendOne(db, keys, sub, message) {
+	try {
+		const res = await fetch(sub.endpoint, {
+			method: "POST",
+			headers: {
+				Authorization: await vapidHeader(keys, sub.endpoint),
+				"Content-Encoding": "aes128gcm",
+				"Content-Type": "application/octet-stream",
+				TTL: String(message.ttl ?? 86400),
+				Urgency: "normal"
+			},
+			body: await encryptPush(sub, JSON.stringify({ title: message.title, body: message.body, url: message.url ?? "/" }))
+		});
+		if (res.status === 404 || res.status === 410) await db.prepare("DELETE FROM push_subscriptions WHERE endpoint = ?").bind(sub.endpoint).run();
+		else if (!res.ok) console.error(JSON.stringify({ message: "Push hiba", status: res.status, host: new URL(sub.endpoint).host, body: (await res.text()).slice(0, 300) }));
+		return res.ok;
+	} catch (error) {
+		console.error(JSON.stringify({ message: "Push hiba", error: String(error) }));
+		return false;
+	}
+}
+/** Értesítés a megadott dolgozóknak (azonosítók), minden bekapcsolt telefonjukra. */
+async function notifyUsers(db, userIds, message) {
+	const ids = [...new Set(userIds.filter(Boolean))];
+	if (ids.length === 0) return 0;
+	const keys = await vapidKeys(db);
+	const { results } = await db.prepare(`SELECT push_subscriptions.* FROM push_subscriptions JOIN users ON users.id = push_subscriptions.user_id
+			 WHERE users.archived_at IS NULL AND push_subscriptions.user_id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).all();
+	const sent = await Promise.all(results.map((sub) => sendOne(db, keys, sub, message)));
+	return sent.filter(Boolean).length;
+}
+async function adminIds(db) {
+	const { results } = await db.prepare("SELECT id FROM users WHERE role = 'admin' AND archived_at IS NULL").all();
+	return results.map((row) => row.id);
+}
+/** A válasz után, a háttérben küld, hogy a gombnyomás ne lassuljon. */
+function notifyLater(c, work) {
+	const job = work().catch((error) => console.error(JSON.stringify({ message: "Értesítés hiba", error: String(error?.stack ?? error) })));
+	try {
+		c.executionCtx.waitUntil(job);
+	} catch {
+		return job;
+	}
+}
+var HU_MONTHS = ["január", "február", "március", "április", "május", "június", "július", "augusztus", "szeptember", "október", "november", "december"];
+var HU_DAYS = ["hétfő", "kedd", "szerda", "csütörtök", "péntek", "szombat", "vasárnap"];
+var monthName = (month) => `${month.slice(0, 4)}. ${HU_MONTHS[Number(month.slice(5, 7)) - 1]}`;
+var monthIn = (month) => `${monthName(month)}${Number(month.slice(5, 7)) >= 9 ? "ben" : "ban"}`;
+var dayLabel = (day) => `${HU_MONTHS[Number(day.slice(5, 7)) - 1]} ${Number(day.slice(8, 10))}. (${HU_DAYS[weekday(day)]})`;
+async function userName(db, id) {
+	return await db.prepare("SELECT name FROM users WHERE id = ?").bind(id).first("name") ?? "Egy kolléga";
+}
+/** Cserekérés eseményei: kinek, mit írunk. */
+async function notifySwap(db, swap, event) {
+	const from = await userName(db, swap.from_user);
+	const to = await userName(db, swap.to_user);
+	const day = dayLabel(swap.day);
+	const url = "/#/csere";
+	if (event === "asked") return notifyUsers(db, [swap.to_user], { title: "Cserekérés", body: `${from} megkérdezte, átvennéd-e a napját: ${day}.`, url });
+	if (event === "accepted") return notifyUsers(db, await adminIds(db), { title: "Csere jóváhagyásra vár", body: `${to} átvenné ${from} napját: ${day}.`, url });
+	if (event === "declined") return notifyUsers(db, [swap.from_user], { title: "A csere nem jött össze", body: `${to} nem tudja átvenni a napodat: ${day}.`, url });
+	if (event === "approved") return notifyUsers(db, [swap.from_user, swap.to_user], { title: "Csere jóváhagyva", body: `${day}: ${to} dolgozik ${from} helyett${swap.return_day ? `, cserébe ${dayLabel(swap.return_day)} ${from} ${to} helyett` : ""}.`, url });
+	if (event === "rejected") return notifyUsers(db, [swap.from_user, swap.to_user], { title: "Csere elutasítva", body: `A tulajdonos nem hagyta jóvá a cserét (${day}).`, url });
+}
+/** Új vagy módosított beosztás: minden aktív dolgozónak. */
+async function notifySchedule(db, month, again) {
+	const { results } = await db.prepare("SELECT id FROM users WHERE role = 'employee' AND archived_at IS NULL").all();
+	return notifyUsers(db, results.map((row) => row.id), {
+		title: again ? "Változott a beosztás" : "Kész az új beosztás",
+		body: `${again ? "Módosult" : "Elkészült"} a beosztás: ${monthName(month)}. Nézd meg, mikor dolgozol.`,
+		url: `/#/beosztas/${month}`
+	});
+}
+/** Naponta egyszer (reggel): emlékeztető azoknak, akik még nem jelölték be, mikor dolgoznának. */
+async function deadlineReminders(db, now = new Date()) {
+	await ensurePushTables(db);
+	const day = today(now);
+	const first = `${day.slice(0, 7)}-01`;
+	let sent = 0;
+	for (const step of [0, 1, 2]) {
+		const date = new Date(`${first}T00:00:00Z`);
+		date.setUTCMonth(date.getUTCMonth() + step);
+		const month = date.toISOString().slice(0, 7);
+		const lastDay = await customDeadline(db, month) ?? defaultDeadline(month);
+		const daysLeft = Math.round((Date.parse(`${lastDay}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / DAY_MS$1);
+		if (daysLeft !== 2 && daysLeft !== 0) continue;
+		const key = `deadline:${month}:${day}`;
+		const { meta } = await db.prepare("INSERT OR IGNORE INTO push_sent (key, sent_at) VALUES (?, ?)").bind(key, Date.now()).run();
+		if (meta.changes !== 1) continue;
+		const { results } = await db.prepare(`SELECT id FROM users WHERE role = 'employee' AND archived_at IS NULL
+				 AND id NOT IN (SELECT user_id FROM availability WHERE day BETWEEN ? AND ?)`).bind(`${month}-01`, `${month}-31`).all();
+		sent += await notifyUsers(db, results.map((row) => row.id), {
+			title: daysLeft === 0 ? "Ma jár le a határidő" : "Közeleg a határidő",
+			body: `Jelöld be, mikor dolgoznál ${monthIn(month)}. ${daysLeft === 0 ? "Ma van a határidő." : `A határidő: ${dayLabel(lastDay)}.`}`,
+			url: `/#/mikor/${month}`
+		});
+	}
+	return sent;
+}
+/** Telefon fel- és leiratkozása, próbaértesítés. Minden bejelentkezett felhasználónak. */
+var pushRoutes = new Hono().get("/", async (c) => {
+	const keys = await vapidKeys(c.env.DB);
+	const row = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM push_subscriptions WHERE user_id = ?").bind(c.get("user").id).first();
+	return c.json({ publicKey: keys.public_key, devices: row?.n ?? 0 });
+}).post("/", async (c) => {
+	const body = await readBody(c);
+	const endpoint = text(body, "endpoint");
+	const keys = body["keys"] && typeof body["keys"] === "object" ? body["keys"] : {};
+	const p256dh = typeof keys.p256dh === "string" ? keys.p256dh : "";
+	const auth = typeof keys.auth === "string" ? keys.auth : "";
+	let host = "";
+	try {
+		host = new URL(endpoint).protocol === "https:" ? new URL(endpoint).host : "";
+	} catch {}
+	if (!host || endpoint.length > 1e3 || !/^[A-Za-z0-9_-]{80,100}$/.test(p256dh) || !/^[A-Za-z0-9_-]{16,32}$/.test(auth)) fail("Hibás értesítési adat.");
+	await ensurePushTables(c.env.DB);
+	await c.env.DB.prepare(`INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth`).bind(endpoint, c.get("user").id, p256dh, auth, Date.now()).run();
+	return c.json({ ok: true });
+}).post("/remove", async (c) => {
+	const endpoint = text(await readBody(c), "endpoint");
+	await ensurePushTables(c.env.DB);
+	await c.env.DB.prepare("DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?").bind(endpoint, c.get("user").id).run();
+	return c.json({ ok: true });
+}).post("/test", async (c) => {
+	const user = c.get("user");
+	if (!await allowAttempt(c.env.DB, `pushtest:${user.id}`, 10)) fail("Túl sok próba. Várj egy kicsit.", 429);
+	const sent = await notifyUsers(c.env.DB, [user.id], { title: "Napolizza", body: "Működik! Ide érkeznek majd az értesítések.", url: "/#/profil" });
+	if (sent === 0) fail("Nem sikerült értesítést küldeni. Kapcsold ki, majd be az értesítéseket, és próbáld újra.");
+	return c.json({ ok: true, sent });
 });
 // src/index.ts
 var LOCAL_HOSTS = /* @__PURE__ */ new Set([
@@ -1762,6 +1986,7 @@ api.route("/checklist", todayLists);
 api.route("/materials", materials);
 api.route("/stock", stock);
 api.route("/swaps", swaps);
+api.route("/push", pushRoutes);
 api.use("/admin/*", async (c, next) => {
 	if (c.get("user").role !== "admin") fail("Ehhez nincs jogosultságod.", 403);
 	await next();
@@ -1794,6 +2019,25 @@ var FRONT_PATCHES_4 = [
 	["h===`profil`&&W(Qe,", "h===`csere`&&W(NpCsere,{admin:p}),h===`profil`&&W(Qe,"],
 	["h===`csapat`&&W(Bn,{selected:a})", "W(NpCsereJelzo,{page:h}),h===`csapat`&&W(Bn,{selected:a})"]
 ];
+/** Értesítések a telefonra: beállítás a Profilom oldalon, sáv a többi oldalon, leiratkozás kilépéskor. */
+var FRONT_PATCHES_PUSH = [["var Wn=document.querySelector(`#app`);", "var NpPushOk=()=>`serviceWorker`in navigator&&`PushManager`in window&&`Notification`in window;\nvar NpIos=()=>/iPhone|iPad|iPod/.test(navigator.userAgent)||navigator.platform===`MacIntel`&&navigator.maxTouchPoints>1;\nvar NpStandalone=()=>matchMedia(`(display-mode: standalone)`).matches||navigator.standalone===!0;\nfunction NpKulcs(k){let s=atob(k.replace(/-/g,`+`).replace(/_/g,`/`)+`===`.slice((k.length+3)%4));return Uint8Array.from(s,c=>c.charCodeAt(0))}\nasync function NpFeliratkozas(){let r=await navigator.serviceWorker.getRegistration(`/`);return r?await r.pushManager.getSubscription():null}\nasync function NpPushBe(){let p=await Notification.requestPermission();if(p!==`granted`)throw new Error(p===`denied`?`Letiltottad az értesítéseket. A telefon beállításaiban engedélyezheted újra.`:`Nem engedélyezted az értesítéseket.`);let{publicKey:k}=await H(`/push`);await navigator.serviceWorker.register(`/sw.js`);let r=await navigator.serviceWorker.ready,s=await r.pushManager.getSubscription();if(s){let o=s.options?.applicationServerKey;if(o&&btoa(String.fromCharCode(...new Uint8Array(o))).replace(/\\+/g,`-`).replace(/\\//g,`_`).replace(/=+$/,``)!==k){await s.unsubscribe();s=null}}s??=await r.pushManager.subscribe({userVisibleOnly:!0,applicationServerKey:NpKulcs(k)});await H(`/push`,{method:`POST`,body:s.toJSON()})}\nasync function NpPushLe(){try{if(!NpPushOk())return;let s=await NpFeliratkozas();if(s){await H(`/push/remove`,{method:`POST`,body:{endpoint:s.endpoint}}).catch(()=>void 0);await s.unsubscribe()}}catch{}}\nfunction NpErtesites(){let[st,setSt]=F(`betolt`),{busy:b,error:er,run:run}=q(),[ok,setOk]=F(``),check=async()=>{if(!NpPushOk())return setSt(NpIos()&&!NpStandalone()?`ios`:`nincs`);if(Notification.permission===`denied`)return setSt(`tiltva`);let s=await NpFeliratkozas();setSt(s&&Notification.permission===`granted`?`be`:`ki`)};I(()=>{check().catch(()=>setSt(`ki`))},[]);return W(`section`,{children:[W(`h2`,{children:`Értesítések a telefonra`}),W(`p`,{class:`hint`,children:`Szól a telefonod, ha kész az új beosztás, ha cserét kérnek tőled vagy válaszoltak a cserekérésedre, és ha közeleg a határidő, ameddig be kell jelölnöd, mikor dolgoznál.`}),st===`ios`&&W(`div`,{class:`notice`,children:[W(`p`,{children:`iPhone-on akkor működik, ha az app ki van téve a kezdőképernyőre:`}),W(`ol`,{children:[W(`li`,{children:`Safariban koppints a Megosztás gombra (négyzet felfelé mutató nyíllal).`}),W(`li`,{children:`Válaszd a „Főképernyőhöz adás” lehetőséget.`}),W(`li`,{children:`Nyisd meg az appot a kezdőképernyőről, és itt kapcsold be az értesítéseket.`})]})]}),st===`nincs`&&W(`p`,{children:`Ez a böngésző nem tud értesítést fogadni. Androidon Chrome-mal, iPhone-on a kezdőképernyőre tett appal működik.`}),st===`tiltva`&&W(`p`,{children:`Az értesítések le vannak tiltva ennél az appnál. Engedélyezd a telefon beállításaiban (vagy a böngészőben a cím melletti ikonnál), majd nyisd meg újra az appot.`}),st===`be`&&W(`p`,{children:[W(`strong`,{children:`Be vannak kapcsolva`}),` ezen a készüléken.`]}),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),st===`ki`&&W(`button`,{type:`button`,class:`button primary`,disabled:b,onClick:()=>void run(async()=>{setOk(``);await NpPushBe();await check()}),children:`Értesítések bekapcsolása`}),st===`be`&&W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button outline`,disabled:b,onClick:()=>void run(async()=>{setOk(``);await H(`/push/test`,{method:`POST`});setOk(`Elküldtem. Pár másodpercen belül meg kell jelennie.`)}),children:`Próbaértesítés`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>void run(async()=>{setOk(``);await NpPushLe();await check()}),children:`Kikapcsolás`})]})]})}\nfunction NpErtesitoSav(e){let[show,setShow]=F(``);I(()=>{try{if(NpPushOk()&&Notification.permission===`granted`){NpFeliratkozas().then(s=>{s&&H(`/push`,{method:`POST`,body:s.toJSON()}).catch(()=>void 0)},()=>void 0);return}if(localStorage.getItem(`npErtesitesKesobb`))return;if(NpPushOk()&&Notification.permission===`default`)setShow(`be`);else if(!NpPushOk()&&NpIos()&&!NpStandalone())setShow(`ios`)}catch{}},[]);if(!show||e.page===`profil`)return null;return W(`p`,{class:`notice`,children:[show===`ios`?`Tedd ki az appot a kezdőképernyőre, és a telefonod szól az új beosztásról és a cserékről. `:`Kapcsold be az értesítéseket, és a telefonod szól az új beosztásról és a cserékről. `,W(`span`,{class:`swap-buttons`,children:[W(`a`,{class:`button primary`,href:`#/profil`,children:show===`ios`?`Megmutatom, hogyan`:`Bekapcsolom`}),W(`button`,{type:`button`,class:`button quiet`,onClick:()=>{try{localStorage.setItem(`npErtesitesKesobb`,`1`)}catch{}setShow(``)},children:`Most nem`})]})]})}\nvar Wn=document.querySelector(`#app`);"], ["W(`section`,{children:[W(`h2`,{children:`Jelszó megváltoztatása`})", "W(NpErtesites,{}),W(`section`,{children:[W(`h2`,{children:`Jelszó megváltoztatása`})"], ["W(NpCsereJelzo,{page:h}),", "W(NpCsereJelzo,{page:h}),W(NpErtesitoSav,{page:h}),"], ["H(`/logout`,{method:`POST`})", "NpPushLe().then(()=>H(`/logout`,{method:`POST`}))"]];
+var SW_SCRIPT = "// Napolizza – értesítések fogadása a telefonon.\nself.addEventListener(\"install\", () => self.skipWaiting());\nself.addEventListener(\"activate\", (event) => event.waitUntil(self.clients.claim()));\nself.addEventListener(\"push\", (event) => {\n\tlet data = {};\n\ttry { data = event.data ? event.data.json() : {}; } catch { data = { body: event.data ? event.data.text() : \"\" }; }\n\tevent.waitUntil(self.registration.showNotification(data.title || \"Napolizza\", {\n\t\tbody: data.body || \"\",\n\t\ticon: \"/ikon-192.png\",\n\t\tbadge: \"/ikon-192.png\",\n\t\tlang: \"hu\",\n\t\tdata: { url: data.url || \"/\" }\n\t}));\n});\nself.addEventListener(\"notificationclick\", (event) => {\n\tevent.notification.close();\n\tconst url = new URL(event.notification.data?.url || \"/\", self.location.origin).href;\n\tevent.waitUntil((async () => {\n\t\tconst windows = await self.clients.matchAll({ type: \"window\", includeUncontrolled: true });\n\t\tfor (const client of windows) {\n\t\t\tif (new URL(client.url).origin !== self.location.origin) continue;\n\t\t\ttry { await client.focus(); } catch {}\n\t\t\ttry { await client.navigate(url); return; } catch {}\n\t\t\tclient.postMessage({ type: \"open\", url });\n\t\t\treturn;\n\t\t}\n\t\tawait self.clients.openWindow(url);\n\t})());\n});\n";
+var MANIFEST = {
+	name: "Napolizza beosztás",
+	short_name: "Napolizza",
+	lang: "hu",
+	start_url: "/",
+	scope: "/",
+	display: "standalone",
+	background_color: "#ffffff",
+	theme_color: "#92b481",
+	icons: [
+		{ src: "/ikon-192.png", sizes: "192x192", type: "image/png" },
+		{ src: "/ikon-512.png", sizes: "512x512", type: "image/png" }
+	]
+};
+app.get("/sw.js", (c) => c.body(SW_SCRIPT, 200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache", "Service-Worker-Allowed": "/" }));
+app.get("/manifest.webmanifest", (c) => c.body(JSON.stringify(MANIFEST), 200, { "Content-Type": "application/manifest+json", "Cache-Control": "no-cache" }));
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
@@ -1810,7 +2054,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
@@ -1819,7 +2063,20 @@ app.get(FRONT_FILE, async (c) => {
 	headers.set("Cache-Control", "no-cache");
 	return new Response(body, { status: 200, headers });
 });
-app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
+app.all("*", async (c) => {
+	const res = await c.env.ASSETS.fetch(c.req.raw);
+	if (!(res.headers.get("Content-Type") ?? "").startsWith("text/html")) return res;
+	// A telepíthető app (kezdőképernyő) és az iPhone-os értesítések ehhez kellenek.
+	return new HTMLRewriter().on("head", { element(head) {
+		head.append('<link rel="manifest" href="/manifest.webmanifest" /><meta name="apple-mobile-web-app-capable" content="yes" /><meta name="mobile-web-app-capable" content="yes" /><meta name="apple-mobile-web-app-title" content="Napolizza" />', { html: true });
+	} }).transform(res);
+});
 // \0virtual:cloudflare/worker-entry
-var worker_entry_default = app ?? {};
+var worker_entry_default = {
+	fetch: app.fetch,
+	/** Naponta reggel (cron): emlékeztető a jelölési határidőre. */
+	scheduled(event, env, ctx) {
+		ctx.waitUntil(deadlineReminders(env.DB, new Date(event.scheduledTime ?? Date.now())).catch((error) => console.error(JSON.stringify({ message: "Emlékeztető hiba", error: String(error?.stack ?? error) }))));
+	}
+};
 export { worker_entry_default as default };

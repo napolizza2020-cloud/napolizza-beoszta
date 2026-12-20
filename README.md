@@ -19,7 +19,7 @@ A kódot közvetlenül a Cloudflare-en futó programból mentettük ki, és soro
 A felület eredeti forráskódja nincs meg, csak a lefordított változat (`public/assets/index-COghpdJm.js` és `index-DLL1E4Mc.css`).
 Ezért a 2026-12-19-i módosításokat (péntek hosszú nap, délutános műszak 17–21, „pénteken csak délután” ráérés, Teendők előrébb a menüben)
 a szerver teszi bele a felületbe, amikor a böngésző letölti: lásd `worker/index.js` végén a `FRONT_PATCHES`, `FRONT_PATCHES_2`, `FRONT_PATCHES_3`
-és `CSS_EXTRA` részeket. A műszakcsere oldala (Csere menüpont, 2026-12-20) a `FRONT_PATCHES_4`-ben van, a szerver oldala a `src/swaps.ts` résznél. Ezek szövegcserék; ha a `public/assets` fájljait valaha lecseréled egy újrafordított felületre, ezeket is át kell nézni.
+és `CSS_EXTRA` részeket. A műszakcsere oldala (Csere menüpont, 2026-12-20) a `FRONT_PATCHES_4`-ben van, a szerver oldala a `src/swaps.ts` résznél. Az értesítések a telefonra (2026-12-20) a `src/push.ts` résznél és a `FRONT_PATCHES_PUSH`-ban vannak; a `/sw.js` és a `/manifest.webmanifest` fájlt a szerver adja, a napi határidő-emlékeztetőt a `triggers.crons` (reggel 7 UTC) indítja. Ezek szövegcserék; ha a `public/assets` fájljait valaha lecseréled egy újrafordított felületre, ezeket is át kell nézni.
 
 **Ne töltsd fel egy régebbi saját forrásból a programot**, mert az eltüntetné ezeket a módosításokat.
 
