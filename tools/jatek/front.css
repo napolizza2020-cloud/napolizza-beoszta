@@ -1,0 +1,37 @@
+[href="#/jatek"]{--ikon:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 21L3.5 6.5a14 14 0 0 1 17 0z'/><path d='M5.6 9.8a11 11 0 0 1 12.8 0'/><circle cx='12' cy='12.5' r='1.2'/><circle cx='9.3' cy='11.8' r='.6'/><circle cx='14' cy='15.6' r='.6'/></svg>")}
+.np-jatek-en-kartya{display:flex;gap:.875rem;align-items:center}.np-jatek-en-kartya p{margin:.125rem 0 0}.np-jatek-en-kartya strong{font-size:1.125rem}
+.np-jatek-start{min-height:3.5rem;font-size:1.125rem}
+.np-jatek-szabaly summary{cursor:pointer;font-weight:600;padding:.25rem 0}.np-jatek-szabaly ul{list-style:none;margin:.5rem 0 0;padding:0;display:grid;gap:.5rem}.np-jatek-szabaly li{display:flex;align-items:center;gap:.625rem;line-height:1.35}
+.np-jatek-ikon{flex:none;width:2.25rem;height:2.25rem;display:inline-flex;align-items:center;justify-content:center;font-size:1.5rem}.np-jatek-ikon svg{width:100%;height:100%}
+.np-jatek-palya{display:grid;gap:.625rem;user-select:none;-webkit-user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.np-jatek-fej{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;min-height:2.5rem}
+.np-jatek-pont{font:700 2.25rem/1 Sansita,Asap Variable,sans-serif;color:#2c4a22}
+.np-jatek-combo{font-weight:700;color:var(--szurke);font-size:1rem}.np-jatek-combo.np-jatek-tuz{color:#c2410c;animation:np-jatek-pulzus .5s ease-in-out infinite alternate}
+.np-jatek-ido{height:.5rem;border-radius:999px;background:#e6e1d4;overflow:hidden}.np-jatek-ido i{display:block;height:100%;background:linear-gradient(90deg,#d9442e,#e7a94f,#3f8a3a);transform-origin:left}
+.np-jatek-racs{display:grid;grid-template-columns:repeat(3,1fr);gap:.625rem;padding:.75rem;border-radius:20px;background:radial-gradient(circle at 50% 120%,#7a3b16,#3b1d0c 70%);box-shadow:inset 0 0 0 4px #5a2c12}
+.np-jatek-hely{position:relative;aspect-ratio:1;border-radius:50%;background:radial-gradient(circle,#5c2d12 55%,#4a230d);box-shadow:inset 0 4px 10px #0008}
+.np-jatek-elem{position:absolute;inset:4%;border:0;padding:0;margin:0;background:none;border-radius:50%;cursor:pointer;animation:np-jatek-be .14s ease-out;touch-action:manipulation}
+.np-jatek-elem svg,.np-jatek-elem img{width:100%;height:100%;display:block;border-radius:50%;object-fit:cover;pointer-events:none}
+.np-jatek-pizza img{box-shadow:0 0 0 4px #e7a94f}
+.np-jatek-arany{filter:drop-shadow(0 0 10px #ffd95a)}
+.np-jatek-fonok img,.np-jatek-mono{box-shadow:0 0 0 4px #ffd95a,0 0 16px #ffd95a}
+.np-jatek-mono{width:100%;height:100%;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#3f8a3a;color:#fff;font:700 1.75rem Sansita,sans-serif}
+.np-jatek-sapka{position:absolute;top:-22%;left:50%;transform:translateX(-50%) rotate(-8deg);font-size:1.75rem;pointer-events:none}
+.np-jatek-kapott{animation:np-jatek-ki .18s ease-in forwards}.np-jatek-el{animation:np-jatek-hul .15s ease-in forwards}
+.np-jatek-lebeg{position:absolute;left:50%;top:30%;transform:translateX(-50%);font:700 1.375rem Sansita,sans-serif;pointer-events:none;animation:np-jatek-fel .7s ease-out forwards;z-index:2;text-shadow:0 2px 4px #0009;white-space:nowrap}.np-jatek-lebeg.jo{color:#fff}.np-jatek-lebeg.rossz{color:#ff8a7a}
+.np-jatek-raz .np-jatek-racs{animation:np-jatek-razas .25s}
+.np-jatek-vissza{min-height:60vh;place-items:center}.np-jatek-vissza span{font:700 5rem Sansita,sans-serif;color:#d9442e;animation:np-jatek-be .35s ease-out}
+.np-jatek-eredmeny{text-align:center;display:grid;gap:.375rem;border:2px solid var(--zold);border-radius:16px;padding:1rem}.np-jatek-eredmeny p{margin:0}
+.np-jatek-nagy{font:700 3.5rem/1 Sansita,Asap Variable,sans-serif;color:#2c4a22}.np-jatek-nagy small{font-size:1.25rem}
+.np-jatek-rekord{font-weight:700;color:#c2410c;font-size:1.125rem}.np-jatek-stat{color:var(--szurke);font-size:.9375rem}.np-jatek-cel{font-size:1.0625rem;margin-top:.25rem!important}
+.np-jatek-fulek{display:flex;gap:.375rem;background:#efeadf;border-radius:999px;padding:.25rem}.np-jatek-fulek button{flex:1;border:0;background:none;border-radius:999px;padding:.5rem;font:inherit;font-weight:600;color:var(--szurke);cursor:pointer}.np-jatek-fulek .aktiv{background:#fff;color:inherit;box-shadow:0 1px 3px #0002}
+.np-jatek-rangsor{display:grid;gap:.75rem}.np-jatek-rangsor h2{margin:0}.np-jatek-rangsor>p{margin:0}
+.np-jatek-lista{list-style:none;margin:0;padding:0;display:grid;gap:.375rem}.np-jatek-lista li{display:flex;align-items:center;gap:.625rem;padding:.5rem .75rem;border:1px solid var(--vonal);border-radius:12px}.np-jatek-lista li.np-jatek-en{border-color:var(--zold);background:#eef6ea}
+.np-jatek-hely-szam{width:1.75rem;text-align:center;font-weight:700;font-size:1.125rem}.np-jatek-nev{flex:1;display:grid;min-width:0}.np-jatek-nev small{color:var(--szurke);font-size:.8125rem}.np-jatek-lista strong{font:700 1.25rem Sansita,sans-serif}
+@keyframes np-jatek-be{from{transform:scale(.3);opacity:0}to{transform:scale(1);opacity:1}}
+@keyframes np-jatek-ki{to{transform:scale(1.25);opacity:0}}
+@keyframes np-jatek-hul{to{transform:scale(.4);opacity:0}}
+@keyframes np-jatek-fel{from{opacity:1;transform:translate(-50%,0)}to{opacity:0;transform:translate(-50%,-2.5rem)}}
+@keyframes np-jatek-pulzus{to{transform:scale(1.08)}}
+@keyframes np-jatek-razas{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+@media (prefers-reduced-motion:reduce){.np-jatek-elem,.np-jatek-lebeg,.np-jatek-combo{animation:none!important}}
