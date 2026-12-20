@@ -55,3 +55,29 @@ W(`li`,{children:[W(`span`,{class:`np-jatek-ikon`,dangerouslySetInnerHTML:{__htm
 W(`section`,{class:`np-jatek-rangsor`,children:[W(`h2`,{children:`Ranglista`}),W(`div`,{class:`np-jatek-fulek`,role:`tablist`,children:[[`heti`,`Ezen a héten`],[`ossz`,`Minden idők`]].map(([k,l])=>W(`button`,{type:`button`,role:`tab`,"aria-selected":tab===k,class:tab===k?`aktiv`:``,onClick:()=>st(k),children:l},k))}),
 W(NpJatekLista,{rows:tab===`heti`?heti:d.ossz,me:d.me,ures:tab===`heti`?`Ezen a héten még senki nem játszott. Legyél te az első!`:`Még senki nem játszott.`}),
 tab===`heti`&&W(`p`,{class:`hint`,children:`A heti ranglista hétfőn indul újra. Ha valaki elveszi tőled az első helyet, szól a telefonod.`})]})]})}
+var NpBjSzin=[`♠`,`♥`,`♦`,`♣`],NpBjErtek=[`A`,`2`,`3`,`4`,`5`,`6`,`7`,`8`,`9`,`10`,`J`,`Q`,`K`];
+function NpBjPakli(){let p=[];for(let i=0;i<4;i++)for(let s of NpBjSzin)for(let v of NpBjErtek)p.push({s,v});for(let i=p.length-1;i>0;i--){let j=Math.floor(Math.random()*(i+1));[p[i],p[j]]=[p[j],p[i]]}return p}
+function NpBjOsszeg(k){let t=0,a=0;for(let c of k){if(c.v===`A`){a++;t+=11}else t+=[`J`,`Q`,`K`].includes(c.v)?10:Number(c.v)}while(t>21&&a>0){t-=10;a--}return t}
+var NpBjBj=k=>k.length===2&&NpBjOsszeg(k)===21;
+function NpBjLap(e){let{c:c,rejtett:r}=e;if(r)return W(`span`,{class:`np-bj-lap np-bj-hatlap`,"aria-label":`lefordított lap`});let piros=c.s===`♥`||c.s===`♦`;return W(`span`,{class:`np-bj-lap${piros?` piros`:``}`,"aria-label":`${c.v}${c.s}`,children:[W(`span`,{class:`np-bj-sarok`,children:[c.v,W(`br`,{}),c.s]}),W(`span`,{class:`np-bj-kozep`,children:c.s})]})}
+function NpBjMerleg(){try{return JSON.parse(localStorage.getItem(`npBjMerleg`))||{w:0,l:0,p:0,sor:0,best:0}}catch{return{w:0,l:0,p:0,sor:0,best:0}}}
+function NpBlackjack(){let{data:d}=$(`/jatek`),pk=ye(null),huz=()=>{if(!pk.current||pk.current.length<15)pk.current=NpBjPakli();return pk.current.shift()},[en,se]=F([]),[oszto,so]=F([]),[all,sa]=F(`uj`),[uz,su]=F(``),[m,sm]=F(NpBjMerleg),
+vege=(eredm,szoveg)=>{sa(`vege`);su(szoveg);sm(x=>{let y2={...x};eredm===`w`?(y2.w++,y2.sor++,y2.best=Math.max(y2.best,y2.sor)):eredm===`l`?(y2.l++,y2.sor=0):y2.p++;try{localStorage.setItem(`npBjMerleg`,JSON.stringify(y2))}catch{}return y2})},
+ujKor=()=>{let e=[huz(),huz()],o=[huz(),huz()];se(e);so(o);su(``);
+if(NpBjBj(e)||NpBjBj(o)){if(NpBjBj(e)&&NpBjBj(o))vege(`p`,`Mindkettőtöknek blackjack. Döntetlen.`);else if(NpBjBj(e))vege(`w`,`Blackjack! 🎉 Nyertél!`);else vege(`l`,`${osztoNev} blackjacket húzott. Vesztettél.`)}else sa(`jatszik`)},
+lapot=()=>{let e=[...en,huz()];se(e);let t=NpBjOsszeg(e);if(t>21)vege(`l`,`${t}, besokalltál. 😬 Vesztettél.`);else if(t===21)megall(e)},
+megall=(e=en)=>{let o=[...oszto];while(NpBjOsszeg(o)<17)o.push(huz());so(o);let a=NpBjOsszeg(e),b=NpBjOsszeg(o);
+if(b>21)vege(`w`,`${osztoNev} besokallt (${b}). Nyertél! 🎉`);else if(a>b)vege(`w`,`${a} a ${b} ellen. Nyertél! 🎉`);else if(a<b)vege(`l`,`${a} a ${b} ellen. Most ${osztoNev===`Az osztó`?`az osztó`:osztoNev} nyert.`);else vege(`p`,`${a}–${b}, döntetlen.`)},
+bossId=d&&d.boss&&d.boss.id,osztoNev=d&&d.boss&&d.boss.id!==d.me?d.boss.name.trim().split(/\s+/).at(-1):`Az osztó`,rejt=all===`jatszik`;
+return W(y,{children:[W(`div`,{children:[W(`h1`,{children:`Blackjack`}),W(`p`,{class:`hint`,children:`Gyűjts minél közelebb 21-hez, de ne lépd túl! Csak játékból, pénz nélkül.`})]}),
+W(`section`,{class:`np-bj-asztal`,children:[
+W(`div`,{class:`np-bj-sor`,children:[W(`div`,{class:`np-bj-ki`,children:[bossId?W(NpKep,{kind:`dm`,name:d.boss.name,user:bossId,small:!0}):null,W(`span`,{children:[osztoNev===`Az osztó`?`Az osztó`:`${osztoNev} osztja`,oszto.length>0&&W(`strong`,{children:rejt?` ?`:` ${NpBjOsszeg(oszto)}`})]})]}),W(`div`,{class:`np-bj-lapok`,children:oszto.map((c,i)=>W(NpBjLap,{c,rejtett:rejt&&i===1},i))})]}),
+W(`div`,{class:`np-bj-sor`,children:[W(`div`,{class:`np-bj-ki`,children:[d&&W(NpKep,{kind:`dm`,name:d.name,user:d.me,small:!0}),W(`span`,{children:[`Te`,en.length>0&&W(`strong`,{children:` ${NpBjOsszeg(en)}`})]})]}),W(`div`,{class:`np-bj-lapok`,children:en.map((c,i)=>W(NpBjLap,{c},i))})]}),
+uz&&W(`p`,{class:`np-bj-uzenet`,children:uz}),
+all===`uj`&&W(`p`,{class:`np-bj-uzenet`,children:`Nyomd meg az „Osztás” gombot!`})]}),
+all===`jatszik`?W(`div`,{class:`np-bj-gombok`,children:[W(`button`,{type:`button`,class:`button primary`,onClick:lapot,children:`Lapot kérek`}),W(`button`,{type:`button`,class:`button outline`,onClick:()=>megall(),children:`Megállok`})]}):
+W(`button`,{type:`button`,class:`button primary np-jatek-start`,onClick:ujKor,children:all===`uj`?`Osztás`:`Új kör`}),
+W(`p`,{class:`hint np-bj-merleg`,children:`Mérleged ezen a telefonon: ${m.w} győzelem, ${m.l} vereség, ${m.p} döntetlen${m.best>1?` · leghosszabb nyerő sorozat: ${m.best}`:``}`}),
+W(`details`,{class:`np-jatek-szabaly`,children:[W(`summary`,{children:`Szabályok`}),W(`ul`,{class:`np-bj-szabaly`,children:[W(`li`,{children:`A számos lap annyit ér, amennyi rá van írva, a J, Q, K 10-et, az ász 11-et vagy 1-et.`}),W(`li`,{children:`„Lapot kérek”: kapsz még egy lapot. Ha 21 fölé mész, vesztettél.`}),W(`li`,{children:`„Megállok”: az osztó addig húz, amíg legalább 17-e nincs. Akinek közelebb van 21-hez, az nyer.`}),W(`li`,{children:`Ász és tízes értékű lap az első két lapból: blackjack, azonnal nyersz.`})]})]})]})}
+function NpJatekok(){let[t,st]=F(()=>{try{return localStorage.getItem(`npJatekFul`)||`reflex`}catch{return`reflex`}}),v=k=>{st(k);try{localStorage.setItem(`npJatekFul`,k)}catch{}};
+return W(`div`,{class:`np-jatekok`,children:[W(`div`,{class:`np-jatek-fulek np-jatekok-fulek`,role:`tablist`,children:[[`reflex`,`🍕 Pizza-reflex`],[`bj`,`🃏 Blackjack`]].map(([k,l])=>W(`button`,{type:`button`,role:`tab`,"aria-selected":t===k,class:t===k?`aktiv`:``,onClick:()=>v(k),children:l},k))}),t===`bj`?W(NpBlackjack,{}):W(NpJatek,{})]})}

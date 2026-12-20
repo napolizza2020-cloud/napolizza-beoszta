@@ -4,8 +4,8 @@ front=open('/home/user/repo/tools/jatek/front.js').read().strip()
 css=' '.join(l.strip() for l in open('/home/user/repo/tools/jatek/front.css').read().splitlines() if l.strip())
 patches=[
  ["m.push({id:`sugo`,label:`Súgó`})","m.push({id:`jatek`,label:`Játék`},{id:`sugo`,label:`Súgó`})"],
- ["h===`sugo`&&W(NpSugo,{admin:p}),","h===`sugo`&&W(NpSugo,{admin:p}),h===`jatek`&&W(NpJatek,{}),"],
- ["];\nreturn T.filter(x=>x.w)}",",\n{c:`Alapok`,w:1,t:`Mi az a Pizza-reflex játék?`,l:[`Egy rövid reflexjáték a csapatnak: a Játék menüben (a „Több” alatt) találod.`,`30 másodperc alatt kapd el a felbukkanó pizzákat. Az égett pizzát és az ananászt hagyd ki, mert pontlevonás jár érte.`,`A ranglistán látod a heti és a minden idők legjobbjait. Ha valaki elveszi tőled a heti első helyet, szól a telefonod.`],o:`jatek`}];\nreturn T.filter(x=>x.w)}"],
+ ["h===`sugo`&&W(NpSugo,{admin:p}),","h===`sugo`&&W(NpSugo,{admin:p}),h===`jatek`&&W(NpJatekok,{}),"],
+ ["];\nreturn T.filter(x=>x.w)}",",\n{c:`Alapok`,w:1,t:`Milyen játékok vannak? Mi az a Pizza-reflex?`,l:[`A Játék menüben (a „Több” alatt) két játék van: a Pizza-reflex és a Blackjack. A Pizza-reflex egy rövid reflexjáték a csapatnak.`,`30 másodperc alatt kapd el a felbukkanó pizzákat. Az égett pizzát és az ananászt hagyd ki, mert pontlevonás jár érte.`,`A ranglistán látod a heti és a minden idők legjobbjait. Ha valaki elveszi tőled a heti első helyet, szól a telefonod.`],o:`jatek`}];\nreturn T.filter(x=>x.w)}"],
  ["uzenetek:`Üzenetek`};","uzenetek:`Üzenetek`,jatek:`Játék`};"],
  ["var Wn=document.querySelector(`#app`);",front+"\nvar Wn=document.querySelector(`#app`);"],
 ]
