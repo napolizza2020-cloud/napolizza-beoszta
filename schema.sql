@@ -191,3 +191,25 @@ CREATE TABLE availability (
 	status TEXT NOT NULL CHECK (status IN ('yes', 'no', 'afternoon')),
 	PRIMARY KEY (user_id, day)
 );
+
+-- Nyitvatartási idő naponként (JSON: 7 elem, hétfőtől, [nyitás, zárás] vagy null)
+-- és a délutános műszak ideje (JSON: [kezdés, vége]), from_day naptól érvényes.
+CREATE TABLE opening_hours (
+	from_day TEXT PRIMARY KEY,
+	hours TEXT NOT NULL,
+	delutanos TEXT NOT NULL
+);
+
+-- Műszakcsere (2026-12-20): a program magától létrehozza, ha még nincs.
+CREATE TABLE IF NOT EXISTS swap_requests (
+	id TEXT PRIMARY KEY,
+	day TEXT NOT NULL,
+	from_user TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	to_user TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+	-- Ha a kérő cserébe elvállalja a kolléga egyik napját.
+	return_day TEXT,
+	note TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK (status IN ('asked', 'waiting', 'approved', 'declined', 'rejected', 'cancelled')),
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
