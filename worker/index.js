@@ -3025,6 +3025,199 @@ var LOCAL_HOSTS = /* @__PURE__ */ new Set([
 	"[::1]"
 ]);
 var TOO_MANY = "Túl sok próbálkozás. Várj 15 percet, és próbáld újra.";
+// src/invites.ts
+/** E-mailes meghívó: a tulajdonos megadja a nevet és az e-mail címet, a dolgozó a linken maga választ felhasználónevet és jelszót. */
+var INVITE_SCHEMA = [`CREATE TABLE IF NOT EXISTS invites (
+	id TEXT PRIMARY KEY,
+	token_hash TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	email TEXT NOT NULL,
+	is_pizzaiolo INTEGER NOT NULL,
+	is_pultos INTEGER NOT NULL,
+	pay_type TEXT NOT NULL,
+	long_day_rate INTEGER,
+	short_day_rate INTEGER,
+	hourly_rate INTEGER,
+	pizza_level INTEGER,
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	used_at INTEGER,
+	user_id TEXT,
+	mail_status TEXT
+)`, `CREATE TABLE IF NOT EXISTS mail_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)`];
+var INVITE_DAYS = 14;
+async function inviteSchema(db) {
+	await db.batch(INVITE_SCHEMA.map((sql) => db.prepare(sql)));
+}
+function parseEmail(value) {
+	const email = (typeof value === "string" ? value : "").trim().toLowerCase();
+	if (email.length > 254 || !/^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[a-z]{2,}$/.test(email)) fail("Adj meg egy érvényes e-mail címet.");
+	return email;
+}
+async function readMailConfig(db) {
+	try {
+		const { results } = await db.prepare("SELECT key, value FROM mail_config").all();
+		return Object.fromEntries(results.map((row) => [row.key, row.value]));
+	} catch (error) {
+		if (error instanceof Error && error.message.includes("no such table")) return {};
+		throw error;
+	}
+}
+function escapeHtml(value) {
+	return String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[ch]);
+}
+function inviteMail(name, link) {
+	const subject = "Meghívó a Napolizza beosztás appba";
+	const text = `Szia ${name}!\n\nMeghívtunk a Napolizza beosztás appba. Itt látod majd a beosztásodat, a teendőket és a keresetedet.\n\nA regisztrációhoz nyisd meg ezt a linket, és válassz magadnak felhasználónevet és jelszót:\n${link}\n\nA link ${INVITE_DAYS} napig érvényes, és csak egyszer használható.\n\nNapolizza`;
+	const html = `<div style="font-family:Arial,sans-serif;font-size:16px;line-height:1.5;color:#222;max-width:520px"><p>Szia ${escapeHtml(name)}!</p><p>Meghívtunk a <strong>Napolizza beosztás</strong> appba. Itt látod majd a beosztásodat, a teendőket és a keresetedet.</p><p>A regisztrációhoz nyomd meg a gombot, és válassz magadnak felhasználónevet és jelszót:</p><p><a href="${escapeHtml(link)}" style="display:inline-block;background:#1f6b3a;color:#fff;text-decoration:none;padding:12px 22px;border-radius:24px;font-weight:bold">Regisztrálok</a></p><p style="font-size:14px;color:#555">Ha a gomb nem működik, másold be ezt a címet a böngészőbe:<br>${escapeHtml(link)}</p><p style="font-size:14px;color:#555">A link ${INVITE_DAYS} napig érvényes, és csak egyszer használható.</p><p>Napolizza</p></div>`;
+	return { subject, text, html };
+}
+/** A tulajdonos Gmail-fiókjában futó Google Apps Script küldi a levelet. Ha nincs beállítva, false. */
+async function sendMail(db, to, mail) {
+	const config = await readMailConfig(db);
+	if (!config.gmail_url || !config.gmail_secret) return { sent: false, reason: "nincs-beallitva" };
+	try {
+		const res = await fetch(config.gmail_url, {
+			method: "POST",
+			headers: { "Content-Type": "text/plain;charset=utf-8" },
+			body: JSON.stringify({ secret: config.gmail_secret, to, subject: mail.subject, text: mail.text, html: mail.html, fromName: "Napolizza" }),
+			redirect: "follow"
+		});
+		const answer = await res.text();
+		if (res.ok && answer.includes("\"ok\":true")) return { sent: true };
+		console.log("gmail hiba", res.status, answer.slice(0, 300));
+		return { sent: false, reason: "hiba" };
+	} catch (error) {
+		console.log("gmail hiba", String(error));
+		return { sent: false, reason: "hiba" };
+	}
+}
+function newToken() {
+	return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+}
+function inviteView(row, now = Date.now()) {
+	return {
+		id: row.id,
+		name: row.name,
+		email: row.email,
+		isPizzaiolo: row.is_pizzaiolo === 1,
+		isPultos: row.is_pultos === 1,
+		createdAt: row.created_at,
+		expired: row.expires_at <= now,
+		mailStatus: row.mail_status
+	};
+}
+async function createInviteLink(c, row) {
+	const token = newToken();
+	const now = Date.now();
+	await c.env.DB.prepare("UPDATE invites SET token_hash = ?, created_at = ?, expires_at = ? WHERE id = ?").bind(await digest(token), now, now + INVITE_DAYS * DAY_MS$1, row.id).run();
+	const link = `${new URL(c.req.url).origin}/meghivo/${token}`;
+	const result = await sendMail(c.env.DB, row.email, inviteMail(row.name, link));
+	await c.env.DB.prepare("UPDATE invites SET mail_status = ? WHERE id = ?").bind(result.sent ? "sent" : result.reason, row.id).run();
+	const fresh = await c.env.DB.prepare("SELECT * FROM invites WHERE id = ?").bind(row.id).first();
+	return { ...inviteView(fresh), link, sent: result.sent, mail: inviteMail(row.name, link) };
+}
+var invitesAdmin = new Hono().get("/", async (c) => {
+	await inviteSchema(c.env.DB);
+	const { results } = await c.env.DB.prepare("SELECT * FROM invites WHERE used_at IS NULL ORDER BY created_at DESC").all();
+	const config = await readMailConfig(c.env.DB);
+	return c.json({ invites: results.map((row) => inviteView(row)), mailReady: Boolean(config.gmail_url && config.gmail_secret) });
+}).post("/", async (c) => {
+	await inviteSchema(c.env.DB);
+	const body = await readBody(c);
+	const input = parseEmployee({ ...body, username: "meghivo" });
+	const email = parseEmail(body["email"]);
+	const level = parseLevel(body["pizzaLevel"]);
+	const taken = await c.env.DB.prepare("SELECT 1 FROM invites WHERE email = ? AND used_at IS NULL").bind(email).first();
+	if (taken) fail("Erre a címre már ment meghívó. A Csapat oldalon újra elküldheted.", 409);
+	const id = crypto.randomUUID();
+	const now = Date.now();
+	await c.env.DB.prepare(`INSERT INTO invites (id, token_hash, name, email, is_pizzaiolo, is_pultos, pay_type, long_day_rate, short_day_rate, hourly_rate, pizza_level, created_at, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, `uj:${id}`, input.name, email, Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, input.isPizzaiolo ? level : null, now, now).run();
+	const row = await c.env.DB.prepare("SELECT * FROM invites WHERE id = ?").bind(id).first();
+	return c.json(await createInviteLink(c, row), 201);
+}).post("/:id/resend", async (c) => {
+	await inviteSchema(c.env.DB);
+	const row = await c.env.DB.prepare("SELECT * FROM invites WHERE id = ? AND used_at IS NULL").bind(c.req.param("id")).first() ?? fail("Nincs ilyen meghívó.", 404);
+	return c.json(await createInviteLink(c, row));
+}).post("/:id/delete", async (c) => {
+	await inviteSchema(c.env.DB);
+	await c.env.DB.prepare("DELETE FROM invites WHERE id = ? AND used_at IS NULL").bind(c.req.param("id")).run();
+	return c.json({ ok: true });
+});
+var mailAdmin = new Hono().get("/", async (c) => {
+	await inviteSchema(c.env.DB);
+	let config = await readMailConfig(c.env.DB);
+	if (!config.gmail_secret) {
+		await c.env.DB.prepare("INSERT OR IGNORE INTO mail_config (key, value) VALUES ('gmail_secret', ?)").bind(newToken()).run();
+		config = await readMailConfig(c.env.DB);
+	}
+	return c.json({ ready: Boolean(config.gmail_url), secret: config.gmail_secret });
+}).put("/", async (c) => {
+	await inviteSchema(c.env.DB);
+	const body = await readBody(c);
+	const url = text(body, "url").trim();
+	if (url === "") {
+		await c.env.DB.prepare("DELETE FROM mail_config WHERE key = 'gmail_url'").run();
+		return c.json({ ready: false });
+	}
+	if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url)) fail("Ez nem jó cím. A Google szkript közzétételekor kapott, /exec-re végződő webalkalmazás-címet másold be.");
+	await c.env.DB.prepare("INSERT INTO mail_config (key, value) VALUES ('gmail_url', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(url).run();
+	return c.json({ ready: true });
+}).post("/test", async (c) => {
+	const body = await readBody(c);
+	const email = parseEmail(body["email"]);
+	const result = await sendMail(c.env.DB, email, {
+		subject: "Napolizza próba e-mail",
+		text: "Ez egy próba e-mail a Napolizza appból. Ha megkaptad, működik a meghívók küldése.",
+		html: "<p>Ez egy próba e-mail a Napolizza appból. Ha megkaptad, működik a meghívók küldése.</p>"
+	});
+	if (!result.sent) fail(result.reason === "nincs-beallitva" ? "Előbb add meg a Google szkript címét." : "Nem sikerült elküldeni. Nézd meg, hogy a szkriptet „Bárki” hozzáféréssel tetted-e közzé, és hogy a teljes kódot másoltad-e be.");
+	return c.json({ ok: true });
+});
+async function findInvite(db, token) {
+	if (!/^[A-Za-z0-9_-]{20,100}$/.test(token)) return null;
+	await inviteSchema(db);
+	return await db.prepare("SELECT * FROM invites WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?").bind(await digest(token), Date.now()).first();
+}
+var invitePublic = new Hono().get("/:token", async (c) => {
+	const row = await findInvite(c.env.DB, c.req.param("token"));
+	if (!row) return fail("Ez a meghívó már nem érvényes. Kérj újat a tulajdonostól.", 404);
+	return c.json({ name: row.name });
+}).post("/:token", async (c) => {
+	const ip = c.req.header("CF-Connecting-IP") ?? "helyi";
+	if (!await allowAttempt(c.env.DB, `invite:${ip}`, 20)) fail(TOO_MANY, 429);
+	const row = await findInvite(c.env.DB, c.req.param("token"));
+	if (!row) return fail("Ez a meghívó már nem érvényes. Kérj újat a tulajdonostól.", 404);
+	const body = await readBody(c);
+	const username = text(body, "username").trim().toLowerCase();
+	if (!/^[a-z0-9._-]{3,30}$/.test(username)) fail("A felhasználónév 3–30 karakter: ékezet nélküli betű, szám, pont, kötőjel vagy aláhúzás.");
+	const password = parseNewPassword(text(body, "password"), username);
+	const id = crypto.randomUUID();
+	const claimed = await c.env.DB.prepare("UPDATE invites SET used_at = ?, user_id = ? WHERE id = ? AND used_at IS NULL").bind(Date.now(), id, row.id).run();
+	if (claimed.meta.changes !== 1) return fail("Ez a meghívó már nem érvényes. Kérj újat a tulajdonostól.", 404);
+	try {
+		await usernameGuard(c.env.DB.prepare(`INSERT INTO users (id, name, username, role, password_hash, must_change_password,
+					is_pizzaiolo, is_pultos, pay_type, long_day_rate, short_day_rate, hourly_rate, created_at)
+				 VALUES (?, ?, ?, 'employee', ?, 0, ?, ?, ?, ?, ?, ?, ?)`).bind(id, row.name, username, await hashPassword(password), row.is_pizzaiolo, row.is_pultos, row.pay_type, row.long_day_rate, row.short_day_rate, row.hourly_rate, Date.now()).run());
+	} catch (error) {
+		await c.env.DB.prepare("UPDATE invites SET used_at = NULL, user_id = NULL WHERE id = ?").bind(row.id).run();
+		throw error;
+	}
+	if (row.pizza_level) await saveLevel(c.env.DB, id, row.pizza_level, row.is_pizzaiolo === 1);
+	await startSession(c, c.env.DB, id);
+	return c.json({ ok: true });
+});
+var INVITE_PAGE = `<!doctype html><html lang="hu"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Regisztráció – Napolizza</title><link rel="icon" href="/ikon-192.png"><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f6f3ec;color:#1d1d1b;font-size:17px;line-height:1.45}
+main{max-width:26rem;margin:0 auto;padding:2rem 1.25rem}img{width:72px;height:72px;display:block;margin:0 auto 1rem}h1{font-size:1.5rem;margin:0 0 .5rem;text-align:center}
+p{margin:.5rem 0}.hint{color:#5d5a52;font-size:.92rem}form{display:grid;gap:1rem;margin-top:1.5rem;background:#fff;border:1px solid #e2ddd0;border-radius:16px;padding:1.25rem}
+label{display:grid;gap:.3rem;font-weight:600}input{font:inherit;padding:.7rem .8rem;border:1px solid #c9c3b4;border-radius:10px;width:100%}input:focus{outline:2px solid #1f6b3a;border-color:#1f6b3a}
+button{font:inherit;font-weight:700;background:#1f6b3a;color:#fff;border:0;border-radius:999px;padding:.85rem 1rem;cursor:pointer}button:disabled{opacity:.6}
+.error{color:#a3261b;background:#fbe9e7;border-radius:10px;padding:.6rem .8rem;margin:0}.center{text-align:center}a{color:#1f6b3a}
+</style></head><body><main><img src="/ikon-192.png" alt=""><h1 id="cim">Regisztráció</h1><p class="center hint" id="al">Betöltés…</p><div id="hely"></div></main>
+<script src="/meghivo-oldal.js"></script></body></html>`;
+var INVITE_SCRIPT = "(function(){var token=location.pathname.split(\"/\").pop();var hely=document.getElementById(\"hely\"),al=document.getElementById(\"al\"),cim=document.getElementById(\"cim\");\nfunction hiba(t){var p=document.createElement(\"p\");p.className=\"error\";p.textContent=t;return p}\nfetch(\"/api/meghivo/\"+encodeURIComponent(token)).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})}).then(function(x){\nif(!x.ok){cim.textContent=\"A megh\u00edv\u00f3 nem \u00e9rv\u00e9nyes\";al.textContent=(x.d&&x.d.error)||\"K\u00e9rj \u00faj megh\u00edv\u00f3t a tulajdonost\u00f3l.\";var a=document.createElement(\"p\");a.className=\"center\";a.innerHTML='<a href=\"/\">Bel\u00e9p\u00e9s az appba</a>';hely.appendChild(a);return}\ncim.textContent=\"Szia, \"+x.d.name+\"!\";al.textContent=\"V\u00e1lassz magadnak felhaszn\u00e1l\u00f3nevet \u00e9s jelsz\u00f3t. Ezekkel l\u00e9psz majd be a Napolizza appba.\";\nvar f=document.createElement(\"form\");f.innerHTML='<label>Felhaszn\u00e1l\u00f3n\u00e9v<input name=\"u\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required minlength=\"3\" maxlength=\"30\"><span class=\"hint\">\u00c9kezet \u00e9s sz\u00f3k\u00f6z n\u00e9lk\u00fcl, p\u00e9ld\u00e1ul: kata.nagy</span></label><label>Jelsz\u00f3<input name=\"p\" type=\"password\" autocomplete=\"new-password\" required minlength=\"8\" maxlength=\"128\"><span class=\"hint\">Legal\u00e1bb 8 karakter.</span></label><label>Jelsz\u00f3 m\u00e9g egyszer<input name=\"p2\" type=\"password\" autocomplete=\"new-password\" required minlength=\"8\" maxlength=\"128\"></label><div id=\"hiba\"></div><button type=\"submit\">Regisztr\u00e1lok</button>';\nhely.appendChild(f);var hb=f.querySelector(\"#hiba\"),gomb=f.querySelector(\"button\");\nf.addEventListener(\"submit\",function(e){e.preventDefault();hb.textContent=\"\";var u=f.u.value.trim().toLowerCase(),p=f.p.value;if(p!==f.p2.value){hb.appendChild(hiba(\"A k\u00e9t jelsz\u00f3 nem egyezik.\"));return}\ngomb.disabled=true;gomb.textContent=\"Regisztr\u00e1l\u00e1s\u2026\";fetch(\"/api/meghivo/\"+encodeURIComponent(token),{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({username:u,password:p})}).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})}).then(function(x){\nif(x.ok){location.replace(\"/\");return}hb.appendChild(hiba((x.d&&x.d.error)||\"Nem siker\u00fclt. Pr\u00f3b\u00e1ld \u00fajra.\"));gomb.disabled=false;gomb.textContent=\"Regisztr\u00e1lok\"},function(){hb.appendChild(hiba(\"Nincs internet, pr\u00f3b\u00e1ld \u00fajra.\"));gomb.disabled=false;gomb.textContent=\"Regisztr\u00e1lok\"})})\n},function(){al.textContent=\"Nincs internet, pr\u00f3b\u00e1ld \u00fajra k\u00e9s\u0151bb.\"})})();\n";
 var app = new Hono();
 app.onError((error, c) => {
 	if (error instanceof HTTPException) return c.json({ error: error.message }, error.status);
@@ -3087,6 +3280,7 @@ api.post("/login", async (c) => {
 	await startSession(c, c.env.DB, user.id);
 	return c.json(toProfile(user));
 });
+api.route("/meghivo", invitePublic);
 api.post("/logout", async (c) => {
 	await endSession(c, c.env.DB);
 	return c.json({ ok: true });
@@ -3150,6 +3344,8 @@ api.route("/admin/nyitas", nyitasAdmin);
 api.route("/admin/stock", stockAdmin);
 api.route("/admin/swaps", swapAdmin);
 api.route("/admin/clock", clockAdmin);
+api.route("/admin/invites", invitesAdmin);
+api.route("/admin/mail", mailAdmin);
 api.all("*", () => fail("Nincs ilyen oldal.", 404));
 app.route("/api", api);
 
@@ -3186,6 +3382,8 @@ var MANIFEST = {
 		{ src: "/ikon-512.png", sizes: "512x512", type: "image/png" }
 	]
 };
+app.get("/meghivo-oldal.js", (c) => c.body(INVITE_SCRIPT, 200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" }));
+app.get("/meghivo/:token", (c) => c.body(INVITE_PAGE, 200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" }));
 app.get("/sw.js", (c) => c.body(SW_SCRIPT, 200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache", "Service-Worker-Allowed": "/" }));
 app.get("/manifest.webmanifest", (c) => c.body(JSON.stringify(MANIFEST), 200, { "Content-Type": "application/manifest+json", "Cache-Control": "no-cache" }));
 /** Új pizzák (az Oktatás helyén): útmutató az új pizzák elkészítéséhez, leírással és képekkel. */
@@ -3228,18 +3426,21 @@ var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{c
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
 	headers.set("Cache-Control", "no-cache");
 	return new Response(body, { status: 200, headers });
 });
+/** E-mailes meghívó a Csapat oldalon. */
+var FRONT_PATCHES_MEGHIVO = [["[NpSz,NpSzS]=F(t?.pizzaLevel??null)","[NpSz,NpSzS]=F(t?.pizzaLevel??null),[NpMh,NpMhS]=F(!t),[NpEm,NpEmS]=F(``)"],["t?null:{password:o}},a=t?await H(","t?null:{password:o}};if(!t&&NpMh){e.onSaved(null,null,await H(`/admin/invites`,{method:`POST`,body:{...r,email:NpEm}}));return}let a=t?await H("],["W(J,{label:`Felhasználónév`,hint:`Ezzel lép be.","!t&&W(NpBelepesMod,{value:NpMh,onValue:NpMhS}),!t&&NpMh&&W(J,{label:`E-mail cím`,hint:`Erre a címre küldjük a meghívót.`,children:W(`input`,{type:`email`,value:NpEm,onInput:e=>NpEmS(e.currentTarget.value),autocomplete:`off`,autocapitalize:`none`,spellcheck:!1,required:!0,maxLength:254})}),!(!t&&NpMh)&&W(J,{label:`Felhasználónév`,hint:`Ezzel lép be."],["!t&&W(J,{label:`Kezdő jelszó`","!t&&!NpMh&&W(J,{label:`Kezdő jelszó`"],["t?`Módosítások mentése`:`Alkalmazott felvétele`","t?`Módosítások mentése`:NpMh?`Meghívó küldése`:`Alkalmazott felvétele`"],["W(In,{person:null,onSaved:(e,t)=>o({person:e,password:t})},`uj`)","W(In,{person:null,onSaved:(e,t,m)=>o(m?{invite:m}:{person:e,password:t})},`uj`)"],["if(a)return W(Fn,{...a});","if(a)return a.invite?W(NpMeghivoKesz,{m:a.invite}):W(Fn,{...a});"],["W(`a`,{class:`button primary`,href:`#/csapat/uj`,children:`Új alkalmazott`})","W(`a`,{class:`button primary`,href:`#/csapat/uj`,children:`Új alkalmazott`}),W(NpMeghivok,{})"],["var Wn=document.querySelector(`#app`);","function NpBelepesMod(e){let{value:v,onValue:set}=e;return W(`fieldset`,{children:[W(`legend`,{children:`Hogyan lép be?`}),W(`div`,{class:`choices np-mod`,children:[W(`label`,{children:[W(`input`,{type:`radio`,name:`npMod`,checked:v,onChange:()=>set(!0)}),W(`span`,{children:`E-mailes meghívóval`})]}),W(`label`,{children:[W(`input`,{type:`radio`,name:`npMod`,checked:!v,onChange:()=>set(!1)}),W(`span`,{children:`Én adok neki kezdő jelszót`})]})]}),W(`span`,{class:`hint`,children:v?`Kap egy e-mailt egy linkkel, és ott maga választ felhasználónevet és jelszót.`:`Te adod meg a felhasználónevét és a kezdő jelszavát, és átadod neki.`})]})}\nfunction NpMeghivoKuldes(e){let{m:m}=e,[cp,scp]=F(!1),mailto=`mailto:${encodeURIComponent(m.email)}?subject=${encodeURIComponent(m.mail.subject)}&body=${encodeURIComponent(m.mail.text)}`;return W(`div`,{class:`swap-buttons np-meghivo-gombok`,children:[W(`a`,{class:m.sent?`button outline`:`button primary`,href:mailto,children:`Megnyitás a levelezőben`}),W(`button`,{type:`button`,class:`button outline`,onClick:()=>void navigator.clipboard.writeText(m.link).then(()=>scp(!0)),children:cp?`Kimásolva`:`Link másolása`}),navigator.share&&W(`button`,{type:`button`,class:`button outline`,onClick:()=>void navigator.share({title:m.mail.subject,text:`Szia ${m.name}! Ezen a linken tudsz regisztrálni a Napolizza appba:`,url:m.link}).catch(()=>void 0),children:`Megosztás`})]})}\nfunction NpMeghivoKesz(e){let{m:m}=e;return W(y,{children:[W(`h1`,{children:[`Meghívó: `,m.name]}),m.sent?W(y,{children:[W(`p`,{class:`np-meghivo-ok`,children:[`Elküldtük a meghívót ide: `,W(`strong`,{children:m.email})]}),W(`p`,{class:`hint`,children:`Ha nem találja, nézze meg a Spam vagy a Promóciók mappát is. Ha a linkre koppint, maga választ felhasználónevet és jelszót, és utána megjelenik a csapatban.`}),W(`details`,{children:[W(`summary`,{children:`Más módon is elküldöm (pl. Messengeren)`}),W(NpMeghivoKuldes,{m:m})]})]}):W(y,{children:[W(`p`,{class:`notice`,children:[`A meghívó elkészült, de az e-mailt most nem tudtuk magunktól elküldeni `,W(`strong`,{children:m.email}),` címre. Küldd el neki te: a gomb megnyitja a leveleződet a kész levéllel, csak a Küldés gombot kell megnyomnod.`]}),W(NpMeghivoKuldes,{m:m})]}),W(`p`,{class:`hint`,children:`A link 14 napig érvényes, és csak egyszer használható. Újat a Csapat oldalon, a Meghívók résznél küldhetsz.`}),W(`a`,{class:`button primary`,href:`#/csapat`,children:`Kész`})]})}\nvar NP_SZKRIPT=s=>`var TITOK = \"${s}\";\\n\\nfunction doPost(e) {\\n  var d = JSON.parse(e.postData.contents);\\n  if (d.secret !== TITOK) return ContentService.createTextOutput('{\"ok\":false}');\\n  MailApp.sendEmail({ to: d.to, subject: d.subject, body: d.text, htmlBody: d.html, name: d.fromName });\\n  return ContentService.createTextOutput('{\"ok\":true}').setMimeType(ContentService.MimeType.JSON);\\n}\\n`;\nfunction NpGmailBeall(e){let{ready:rd,onChange:ch}=e,[cfg,scfg]=F(null),[u,su]=F(``),[te,ste]=F(``),[cp,scp]=F(!1),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),load=()=>H(`/admin/mail`).then(scfg,()=>void 0);return W(`details`,{class:`np-gmail`,onToggle:x=>{x.currentTarget.open&&!cfg&&load()},children:[W(`summary`,{children:rd?`Automatikus e-mail küldés: be van állítva (a Gmailedből)`:`Automatikus e-mail küldés: még nincs beállítva`}),W(`div`,{class:`np-egyeb-tartalom`,children:!cfg?W(`p`,{class:`hint`,children:`Betöltés…`}):[W(`p`,{class:`hint`,children:`A meghívókat a saját Gmail-fiókod küldi el, egy ingyenes Google szkripttel. Ezt egyszer kell beállítani, kb. 5 perc.`}),W(`ol`,{class:`np-lepesek`,children:[W(`li`,{children:[`Nyisd meg a `,W(`a`,{href:`https://script.google.com/home/projects/create`,target:`_blank`,rel:`noreferrer`,children:`script.google.com`}),` oldalt a Gmail-fiókoddal. Megnyílik egy új projekt.`]}),W(`li`,{children:[`Töröld ki, ami a szerkesztőben van, és másold be ezt a kódot: `,W(`button`,{type:`button`,class:`button outline`,onClick:()=>void navigator.clipboard.writeText(NP_SZKRIPT(cfg.secret)).then(()=>scp(!0)),children:cp?`Kimásolva`:`Kód másolása`})]}),W(`li`,{children:`Mentsd el (floppy ikon), majd jobb fent: Telepítés › Új telepítés. A fogaskeréknél válaszd: Webalkalmazás. Végrehajtás: „Én”, Hozzáférés: „Bárki”. Nyomd meg: Telepítés.`}),W(`li`,{children:`Engedélyezd a hozzáférést a Google-fiókodhoz. Ha figyelmeztet, hogy nem ellenőrzött alkalmazás: Speciális › Ugrás a projekthez.`}),W(`li`,{children:`Másold be ide a kapott webalkalmazás-címet (…/exec a vége), és mentsd el.`})]}),W(`pre`,{class:`np-kod`,children:NP_SZKRIPT(cfg.secret)}),W(J,{label:`Webalkalmazás címe`,children:W(`input`,{type:`url`,value:u,placeholder:`https://script.google.com/macros/s/…/exec`,onInput:x=>su(x.currentTarget.value)})}),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button primary`,disabled:b||!u.trim(),onClick:()=>void run(async()=>{sok(``);await H(`/admin/mail`,{method:`PUT`,body:{url:u}});su(``);sok(`Elmentettem. Küldj egy próba e-mailt magadnak!`);ch()}),children:`Mentés`}),rd&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>void run(async()=>{sok(``);await H(`/admin/mail`,{method:`PUT`,body:{url:``}});sok(`Kikapcsoltam az automatikus küldést.`);ch()}),children:`Kikapcsolás`})]}),rd&&W(y,{children:[W(J,{label:`Próba e-mail ide`,children:W(`input`,{type:`email`,value:te,placeholder:`te@gmail.com`,onInput:x=>ste(x.currentTarget.value)})}),W(`button`,{type:`button`,class:`button outline`,disabled:b||!te.trim(),onClick:()=>void run(async()=>{sok(``);await H(`/admin/mail/test`,{method:`POST`,body:{email:te}});sok(`Elküldtem. Nézd meg a postafiókodat!`)}),children:`Próba e-mail küldése`})]})]})]})}\nfunction NpMeghivok(){let[d,sd]=F(null),[kesz,sk]=F(null),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),load=()=>H(`/admin/invites`).then(sd,()=>void 0);I(()=>{load()},[]);if(!d)return null;if(kesz)return W(`section`,{class:`np-meghivok`,children:[W(NpMeghivoKesz,{m:kesz})]});return W(`section`,{class:`np-meghivok`,children:[d.invites.length>0&&W(y,{children:[W(`h2`,{children:`Meghívók`}),W(`p`,{class:`hint`,children:`Ők még nem regisztráltak. Amint regisztrálnak, megjelennek a csapatban.`}),W(`ul`,{class:`kezdo-lista`,children:d.invites.map(m=>W(`li`,{children:W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:m.name}),` `,W(`span`,{class:`hint`,children:[m.email,` · `,m.expired?`lejárt`:m.mailStatus===`sent`?`e-mail elküldve`:`nem ment ki e-mail`]})]}),W(`span`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button outline`,disabled:b,onClick:()=>void run(async()=>{sok(``);let r=await H(`/admin/invites/${m.id}/resend`,{method:`POST`});await load();r.sent?sok(`Újra elküldtem ${m.name} meghívóját.`):sk(r)}),children:`Újraküldés`}),W(Y,{label:`Törlés`,disabled:b,ask:!0,title:`Törlöd ${m.name} meghívóját?`,text:`A link nem fog működni. Később újra meghívhatod.`,onConfirm:()=>void run(async()=>{sok(``);await H(`/admin/invites/${m.id}/delete`,{method:`POST`});await load()})})]})]})},m.id))})]}),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),W(NpGmailBeall,{ready:d.mailReady,onChange:load})]})}\nvar Wn=document.querySelector(`#app`);"]];
+var CSS_MEGHIVO = ".np-kod{background:#f4f1ea;border:1px solid #e2ddd0;border-radius:10px;padding:.75rem;font-size:.78rem;white-space:pre-wrap;word-break:break-all;max-height:14rem;overflow:auto}.np-lepesek{padding-left:1.25rem;display:grid;gap:.5rem}.np-lepesek .button{margin-left:.25rem;padding:.25rem .75rem;min-height:0}.np-meghivo-ok{font-size:1.1rem}.np-meghivok{display:grid;gap:.75rem}.np-meghivok .kezdo-sor{flex-wrap:wrap;gap:.5rem}.np-meghivo-gombok{flex-wrap:wrap}";
 app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
