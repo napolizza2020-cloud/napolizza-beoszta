@@ -276,3 +276,12 @@ CREATE TABLE IF NOT EXISTS payouts (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS payouts_month ON payouts (month, user_id);
+
+-- 2026-12-20: e-mailes meghívók (a program magától hozza létre első használatkor)
+CREATE TABLE IF NOT EXISTS invites (
+	id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, email TEXT NOT NULL,
+	is_pizzaiolo INTEGER NOT NULL, is_pultos INTEGER NOT NULL, pay_type TEXT NOT NULL,
+	long_day_rate INTEGER, short_day_rate INTEGER, hourly_rate INTEGER, pizza_level INTEGER,
+	created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, user_id TEXT, mail_status TEXT
+);
+CREATE TABLE IF NOT EXISTS mail_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
