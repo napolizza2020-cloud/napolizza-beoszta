@@ -990,7 +990,7 @@ var NO_CHANGE = {
 	note: ""
 };
 /** times: az adott napra érvényes nyitvatartási idő és délutános idő (lásd hoursOn). */
-function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false, times = DEFAULT_HOURS) {
+function payBase(day, kind, rates, change = NO_CHANGE, afternoon = false, times = DEFAULT_HOURS) {
 	const worked = kind !== null && !change.absent;
 	if (afternoon && kind !== null) {
 		const paidHours = worked ? change.hours ?? spanHours(times.delutanos) : 0;
@@ -1026,14 +1026,41 @@ function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false, times 
 		amount: Math.round(paidHours * rates.hourlyRate) + change.adjustment
 	};
 }
+/** Egy óra ára azon a napon: a túlóra ennek arányában jár. */
+function hourPrice(day, kind, rates, afternoon, times) {
+	if (rates.payType !== "daily") return rates.hourlyRate;
+	if (afternoon) return rates.shortHours > 0 ? rates.shortDayRate / rates.shortHours : 0;
+	const open = times.hours[weekday(day)];
+	const hours = (open ? spanHours(open) : null) ?? (kind === "long" ? rates.longHours : rates.shortHours);
+	const rate = kind === "long" ? rates.longDayRate : rates.shortDayRate;
+	return hours > 0 ? rate / hours : 0;
+}
+/** clock: a "Műszak indítása/befejezése" gombbal rögzített idők (lásd clockFacts). Késés és korai távozás csak látszik, a túlóra hozzáadódik. */
+function payLine(day, kind, rates, change = NO_CHANGE, afternoon = false, times = DEFAULT_HOURS, clock = null) {
+	const line = payBase(day, kind, rates, change, afternoon, times);
+	if (!clock || kind === null || change.absent) return line;
+	const overtimePay = Math.round(clock.overtime / 60 * hourPrice(day, kind, rates, afternoon, times));
+	return {
+		...line,
+		clockIn: clock.in,
+		clockOut: clock.out,
+		clockOpen: clock.open,
+		clockRemote: clock.remote,
+		lateMinutes: clock.late,
+		earlyMinutes: clock.early,
+		overtimeMinutes: clock.overtime,
+		overtimePay,
+		amount: line.amount + overtimePay
+	};
+}
 function sum(values) {
 	return values.reduce((total, value) => total + value, 0);
 }
 /** Egy ember havi keresete a jóváhagyott napjaiból és a rögzített módosításokból. */
-function monthPay(rates, days, changes, today, openingHours = [DEFAULT_HOURS]) {
+function monthPay(rates, days, changes, today, openingHours = [DEFAULT_HOURS], clocks = new Map()) {
 	const lines = [.../* @__PURE__ */ new Set([...days.keys(), ...changes.keys()])].toSorted().flatMap((day) => {
 		const work = days.get(day);
-		const line = payLine(day, work?.kind ?? null, rates, changes.get(day), work?.afternoon === true, hoursOn(openingHours, day));
+		const line = payLine(day, work?.kind ?? null, rates, changes.get(day), work?.afternoon === true, hoursOn(openingHours, day), clocks.get(day) ?? null);
 		return line.kind !== null || line.adjustment !== 0 ? [line] : [];
 	});
 	const count = (kind) => lines.filter((line) => line.kind === kind && !line.absent && !line.afternoon).length;
@@ -1044,7 +1071,13 @@ function monthPay(rates, days, changes, today, openingHours = [DEFAULT_HOURS]) {
 		longDays: count("long"),
 		shortDays: count("short"),
 		afternoonDays: afternoonLines.length,
-		afternoonPay: sum(afternoonLines.map((line) => line.amount - line.adjustment)),
+		afternoonPay: sum(afternoonLines.map((line) => line.amount - line.adjustment - (line.overtimePay ?? 0))),
+		overtimeMinutes: sum(lines.map((line) => line.overtimeMinutes ?? 0)),
+		overtimePay: sum(lines.map((line) => line.overtimePay ?? 0)),
+		lateMinutes: sum(lines.map((line) => line.lateMinutes ?? 0)),
+		lateCount: lines.filter((line) => (line.lateMinutes ?? 0) > 0).length,
+		earlyMinutes: sum(lines.map((line) => line.earlyMinutes ?? 0)),
+		earlyCount: lines.filter((line) => (line.earlyMinutes ?? 0) > 0).length,
 		hours: rates.payType === "hourly" ? sum(lines.map((line) => line.paidHours ?? 0)) : null,
 		adjustments: sum(lines.map((line) => line.adjustment)),
 		total: sum(lines.map((line) => line.amount)),
@@ -1092,14 +1125,16 @@ async function readPay(db, month, users, only) {
 	const read = async (sql, column) => {
 		return (await (only ? db.prepare(`${sql} AND ${column} = ?2`).bind(month, only) : db.prepare(sql).bind(month)).all()).results;
 	};
-	const [hours, approvedAt, work, changes, rates, openingHours] = await Promise.all([
+	await ensureClockTables(db);
+	const [hours, approvedAt, work, changes, rates, openingHours, clockRows] = await Promise.all([
 		readHours(db),
 		db.prepare("SELECT month FROM approved_months WHERE month = ?").bind(month).first(),
 		read(`SELECT a.user_id, a.day, d.kind, a.job FROM approved_assignments a
 			 JOIN approved_days d ON d.day = a.day WHERE a.day ${IN_MONTH$1}`, "a.user_id"),
 		read(`SELECT * FROM work_changes WHERE day ${IN_MONTH$1}`, "user_id"),
 		read("SELECT * FROM month_rates WHERE month = ?1", "user_id"),
-		readOpeningHours(db)
+		readOpeningHours(db),
+		read(`SELECT * FROM shift_clock WHERE day ${IN_MONTH$1}`, "user_id")
 	]);
 	const now = today();
 	return {
@@ -1124,12 +1159,13 @@ async function readPay(db, month, users, only) {
 				adjustment: row.adjustment,
 				note: row.note
 			}]));
+			const clocks = new Map(clockRows.filter((row) => row.user_id === user.id).map((row) => [row.day, clockFacts(row)]));
 			return {
 				id: user.id,
 				name: user.name,
 				archived: user.archived_at !== null,
 				ratesDiffer: JSON.stringify(used) !== JSON.stringify(current),
-				pay: monthPay(used, days, own, now, openingHours)
+				pay: monthPay(used, days, own, now, openingHours, clocks)
 			};
 		})
 	};
@@ -1174,6 +1210,10 @@ var teamPay = new Hono().put("/hours", async (c) => {
 			"Délutános műszakok",
 			"Órák",
 			"Napok/órák után (Ft)",
+			"Túlóra (perc)",
+			"Túlóra (Ft)",
+			"Késések (perc, nincs levonva)",
+			"Korai távozás (perc, nincs levonva)",
 			"Pótlék és levonás (Ft)",
 			"Összesen bruttó (Ft)",
 			"Megjegyzések"
@@ -1186,7 +1226,11 @@ var teamPay = new Hono().put("/hours", async (c) => {
 			pay.shortDays,
 			pay.afternoonDays,
 			pay.hours ?? "",
-			pay.total - pay.adjustments,
+			pay.total - pay.adjustments - pay.overtimePay,
+			pay.overtimeMinutes,
+			pay.overtimePay,
+			pay.lateMinutes,
+			pay.earlyMinutes,
 			pay.adjustments,
 			pay.total,
 			pay.lines.filter((line) => line.note).map((line) => `${line.day}: ${line.note}`).join(" | ")
@@ -2136,18 +2180,25 @@ async function findSick(db, id) {
 }
 /** Minden, ami a kezdőlapon kell, egyetlen kérésben. */
 async function readHome(db, user) {
-	await Promise.all([ensureSickTable(db), ensureSwapTable(db), ensureNyitasTables(db)]);
+	await Promise.all([ensureSickTable(db), ensureSwapTable(db), ensureNyitasTables(db), ensureClockTables(db)]);
 	const admin = user.role === "admin";
 	const day = today();
-	const [{ results: users }, byDay, opening, openingHours, { results: sickRows }, nyitasRow, swapRow] = await Promise.all([
+	const [{ results: users }, byDay, opening, openingHours, { results: sickRows }, nyitasRow, swapRow, place, { results: clockRows }] = await Promise.all([
 		db.prepare("SELECT * FROM users").all(),
 		readFutureShifts(db),
 		readOpening(db),
 		readOpeningHours(db).catch(() => [DEFAULT_HOURS]),
 		db.prepare("SELECT * FROM sick_requests WHERE day >= ? AND status IN ('open', 'filled') ORDER BY day, created_at").bind(day).all(),
 		db.prepare("SELECT 1 AS ok FROM opening_reports WHERE day = ?").bind(day).first(),
-		admin ? db.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'waiting' AND day >= ?").bind(day).first() : db.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'asked' AND to_user = ? AND day >= ?").bind(user.id, day).first()
+		admin ? db.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'waiting' AND day >= ?").bind(day).first() : db.prepare("SELECT COUNT(*) AS n FROM swap_requests WHERE status = 'asked' AND to_user = ? AND day >= ?").bind(user.id, day).first(),
+		db.prepare("SELECT * FROM clock_place WHERE id = 1").first(),
+		db.prepare("SELECT * FROM shift_clock WHERE day = ? OR (day = ? AND end_at IS NULL)").bind(day, addDays(day, -1)).all()
 	]);
+	// A saját nyitott tegnapi műszak (éjfél utáni zárás) is látszik, hogy le lehessen zárni.
+	const clockOf = (userId, yesterday = false) => {
+		const row = clockRows.find((r) => r.user_id === userId && r.day === day) ?? (yesterday ? clockRows.find((r) => r.user_id === userId) : void 0);
+		return row ? clockFacts(row) : null;
+	};
 	const me = users.find((row) => row.id === user.id) ?? user;
 	const nameOf = (id) => users.find((row) => row.id === id)?.name ?? "?";
 	const collator = new Intl.Collator("hu");
@@ -2172,7 +2223,8 @@ async function readHome(db, user) {
 		job: row.job,
 		time: time(day, row.job),
 		me: row.user_id === user.id,
-		sick: Boolean(sickOf(day, row.user_id))
+		sick: Boolean(sickOf(day, row.user_id)),
+		clock: admin || row.user_id === user.id ? clockOf(row.user_id) : null
 	})).toSorted((a, b) => (a.time?.from ?? "").localeCompare(b.time?.from ?? "") || collator.compare(a.job, b.job) || collator.compare(a.name, b.name));
 	const mine = todayTeam.find((row) => row.me) ?? null;
 	const next = [];
@@ -2203,6 +2255,11 @@ async function readHome(db, user) {
 		todo,
 		swaps: swapRow?.n ?? 0,
 		claimable: claimable.map(toSick),
+		clock: {
+			placeSet: Boolean(place),
+			place: admin && place ? { lat: place.lat, lng: place.lng, radius: place.radius, updatedAt: place.updated_at } : null,
+			record: admin ? null : clockOf(user.id, true)
+		},
 		mySick: sickRows.filter((row) => row.user_id === user.id && (row.status === "filled" || openSick.includes(row))).map(toSick),
 		allSick: admin ? sickRows.filter((row) => openSick.includes(row) || row.status === "filled" && row.updated_at > Date.now() - 3 * DAY_MS$1).map(toSick) : []
 	};
@@ -2282,6 +2339,141 @@ var sick = new Hono().get("/count", async (c) => {
 	const { meta } = await db.prepare("UPDATE sick_requests SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'open'").bind(Date.now(), row.id).run();
 	if (meta.changes !== 1) fail(row.status === "filled" ? "Már elvállalta valaki, a beosztás átíródott. Ha mégis jönnél, beszéljétek meg, és kérjetek cserét." : "Ez a kérés már le van zárva.", 409);
 	return c.json(await readHome(db, user));
+});
+// Műszak indítása / befejezése gombnyomással és egyszeri helyellenőrzéssel.
+var CLOCK_SCHEMA = [
+	`CREATE TABLE IF NOT EXISTS shift_clock (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	day TEXT NOT NULL,
+	job TEXT,
+	plan_from TEXT,
+	plan_to TEXT,
+	start_at INTEGER NOT NULL,
+	start_dist INTEGER,
+	end_at INTEGER,
+	end_dist INTEGER,
+	end_remote INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE (user_id, day)
+)`,
+	`CREATE INDEX IF NOT EXISTS shift_clock_day ON shift_clock (day)`,
+	`CREATE TABLE IF NOT EXISTS clock_place (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	lat REAL NOT NULL,
+	lng REAL NOT NULL,
+	radius INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+)`
+];
+var clockTablesReady = false;
+async function ensureClockTables(db) {
+	if (clockTablesReady) return;
+	await db.batch(CLOCK_SCHEMA.map((sql) => db.prepare(sql)));
+	clockTablesReady = true;
+}
+/** A túlórát legfeljebb ennyi percig számoljuk (ha valaki elfelejtené lezárni). */
+var MAX_OVERTIME = 240;
+/** Ennyi métert engedünk a telefon által jelzett pontatlanságból. */
+var MAX_SLACK = 50;
+var budapestStamp = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Budapest", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+/** Budapesti idő "13:07" alakban, és a nap éjfélétől eltelt percek (éjfél után 1440 fölött). */
+function clockTime(ms, day) {
+	const stamp = budapestStamp.format(new Date(ms));
+	const time = stamp.slice(11, 16);
+	const days = Math.round((Date.parse(`${stamp.slice(0, 10)}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / DAY_MS$1);
+	return { time, minute: minutes(time) + days * 1440 };
+}
+/** Egy rögzített műszak: mikor jött, mikor ment, késés, korai távozás, túlóra (percben). */
+function clockFacts(row) {
+	const start = clockTime(row.start_at, row.day);
+	const end = row.end_at ? clockTime(row.end_at, row.day) : null;
+	const planned = row.plan_from && row.plan_to;
+	const from = planned ? minutes(row.plan_from) : null;
+	const to = planned ? minutes(row.plan_to) : null;
+	return {
+		day: row.day,
+		job: row.job,
+		planFrom: row.plan_from,
+		planTo: row.plan_to,
+		in: start.time,
+		out: end?.time ?? null,
+		open: !end,
+		remote: row.end_remote === 1,
+		late: planned ? Math.max(0, start.minute - from) : 0,
+		early: planned && end ? Math.max(0, to - end.minute) : 0,
+		overtime: planned && end && row.end_remote !== 1 ? Math.min(MAX_OVERTIME, Math.max(0, end.minute - Math.max(to, start.minute))) : 0
+	};
+}
+function distanceMeters(a, b) {
+	const rad = (value) => value * Math.PI / 180;
+	const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+	return 2 * 6371e3 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+function parsePosition(body) {
+	const { lat, lng, accuracy } = body;
+	const ok = typeof lat === "number" && typeof lng === "number" && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && (lat !== 0 || lng !== 0);
+	if (!ok) return fail("Nem sikerült megállapítani a helyedet. Próbáld újra.");
+	return { lat, lng, accuracy: typeof accuracy === "number" && accuracy >= 0 ? accuracy : 0 };
+}
+async function readPlace(db) {
+	await ensureClockTables(db);
+	return await db.prepare("SELECT * FROM clock_place WHERE id = 1").first();
+}
+/** Közel van-e a pizzériához. A telefon pontatlanságából legfeljebb MAX_SLACK métert engedünk. */
+async function checkNear(db, position) {
+	const place = await readPlace(db);
+	if (!place) return fail("A tulajdonos még nem állította be az appban a pizzéria helyét, ezért most nem működik a gomb. Szólj neki.");
+	const distance = Math.round(distanceMeters(place, position));
+	return { distance, near: distance - Math.min(position.accuracy, MAX_SLACK) <= place.radius, accuracy: Math.round(position.accuracy) };
+}
+var clock = new Hono().post("/start", async (c) => {
+	const db = c.env.DB;
+	const user = c.get("user");
+	if (user.role !== "employee") fail("A műszakot az alkalmazottak indítják.", 403);
+	const position = parsePosition(await readBody(c));
+	const day = today();
+	await ensureClockTables(db);
+	const shift = shiftOf(await readFutureShifts(db), day, user.id);
+	if (!shift) fail("Ma nem vagy beosztva, ezért nincs mit elindítani.");
+	if (await db.prepare("SELECT 1 FROM shift_clock WHERE user_id = ? AND day = ?").bind(user.id, day).first()) fail("A mai műszakodat már elindítottad.");
+	const { distance, near, accuracy } = await checkNear(db, position);
+	if (!near) fail(accuracy > 150 ? `A telefon most csak pontatlanul (kb. ${accuracy} m) tudja a helyedet, és így ${distance} m-re lennél a pizzériától. Kapcsold be a pontos helymeghatározást, vagy állj az ablakhoz, és próbáld újra.` : `Most kb. ${distance} m-re vagy a pizzériától. A műszakot csak a pizzériában lehet elindítani.`);
+	const time = shiftTime(await readOpeningHours(db).catch(() => [DEFAULT_HOURS]), day, shift.job);
+	const now = Date.now();
+	await db.prepare(`INSERT INTO shift_clock (id, user_id, day, job, plan_from, plan_to, start_at, start_dist, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, day) DO NOTHING`).bind(crypto.randomUUID(), user.id, day, shift.job, time?.from ?? null, time?.to ?? null, now, distance, now).run();
+	return c.json(await readHome(db, user), 201);
+}).post("/end", async (c) => {
+	const db = c.env.DB;
+	const user = c.get("user");
+	const body = await readBody(c);
+	const remote = body.remote === true;
+	await ensureClockTables(db);
+	// Éjfél utáni zárásnál a tegnapi műszak is lezárható.
+	const row = await db.prepare("SELECT * FROM shift_clock WHERE user_id = ? AND end_at IS NULL AND day >= ? ORDER BY day DESC LIMIT 1").bind(user.id, addDays(today(), -1)).first();
+	if (!row) fail("Nincs elindított műszakod.");
+	let distance = null;
+	if (!remote) {
+		const near = await checkNear(db, parsePosition(body));
+		if (!near.near) return c.json({ confirm: { distance: near.distance } });
+		distance = near.distance;
+	}
+	const { meta } = await db.prepare("UPDATE shift_clock SET end_at = ?, end_dist = ?, end_remote = ? WHERE id = ? AND end_at IS NULL").bind(Date.now(), distance, remote ? 1 : 0, row.id).run();
+	if (meta.changes !== 1) fail("Ezt a műszakot már lezártad.", 409);
+	return c.json(await readHome(db, user));
+});
+var clockAdmin = new Hono().put("/place", async (c) => {
+	const db = c.env.DB;
+	const body = await readBody(c);
+	const position = parsePosition(body);
+	const radius = body.radius;
+	if (!Number.isInteger(radius) || radius < 20 || radius > 500) fail("A távolság 20 és 500 méter között legyen.");
+	if (position.accuracy > 100) fail(`A telefon most csak kb. ${Math.round(position.accuracy)} m pontossággal tudja a helyedet. Kapcsold be a pontos helymeghatározást, vagy állj az ablakhoz, és próbáld újra.`);
+	await ensureClockTables(db);
+	await db.prepare(`INSERT INTO clock_place (id, lat, lng, radius, updated_at) VALUES (1, ?, ?, ?, ?)
+		 ON CONFLICT (id) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, radius = excluded.radius, updated_at = excluded.updated_at`).bind(position.lat, position.lng, radius, Date.now()).run();
+	return c.json(await readHome(db, c.get("user")));
 });
 // src/index.ts
 var LOCAL_HOSTS = /* @__PURE__ */ new Set([
@@ -2396,6 +2588,7 @@ api.route("/swaps", swaps);
 api.route("/push", pushRoutes);
 api.route("/home", home);
 api.route("/sick", sick);
+api.route("/clock", clock);
 api.use("/admin/*", async (c, next) => {
 	if (c.get("user").role !== "admin") fail("Ehhez nincs jogosultságod.", 403);
 	await next();
@@ -2411,6 +2604,7 @@ api.route("/admin/pizzas", pizzaAdmin);
 api.route("/admin/nyitas", nyitasAdmin);
 api.route("/admin/stock", stockAdmin);
 api.route("/admin/swaps", swapAdmin);
+api.route("/admin/clock", clockAdmin);
 api.all("*", () => fail("Nincs ilyen oldal.", 404));
 app.route("/api", api);
 
@@ -2468,12 +2662,15 @@ var CSS_NYITAS = ".nyitas-ma{display:grid;gap:.75rem}.nyitas-ma h2,.nyitas-ma p{
 /** Kezdőlap (belépés után ez fogad) és betegség miatti helyettesítés. */
 var FRONT_PATCHES_KEZDO = [["var Wn=document.querySelector(`#app`);", "var NpKezdoOra=t=>t.endsWith(`:00`)?String(Number(t.slice(0,2))):t.replace(/^0/,``);\nvar NpKezdoIdo=t=>t?`${NpKezdoOra(t.from)} órától ${NpKezdoOra(t.to)} óráig`:``;\nvar NpKezdoNap=(d,ma)=>d===ma?`ma`:`${X(d)}, ${Z(d)}`;\nvar NpKezdoMunka=(j,t)=>[W(`span`,{class:`job job-${j}`,children:j}),t?` ${t.label}`:null];\nfunction NpBetegUrlap(e){let{day:d,userId:u,name:nm,busy:b,act:act,onClose:cl}=e,[n,sn]=F(``);return W(`form`,{class:`kezdo-urlap`,onSubmit:x=>{x.preventDefault();act(`/sick`,{day:d,userId:u,note:n},nm?`Szóltunk a szabad kollégáknak, hogy ${nm} helyett kellene valaki.`:`Szóltunk a szabad kollégáknak. Értesítünk, amint valaki elvállalja. Jobbulást!`).then(ok=>ok&&cl())},children:[W(`p`,{class:`hint`,children:nm?`A szabad kollégák értesítést kapnak, hogy ${nm} helyett be kellene ugrani. Aki elsőként elvállalja, arra íródik át a beosztás.`:`A szabad kollégák értesítést kapnak a telefonjukra. Aki elsőként elvállalja, arra íródik át a beosztás, és ezt a napot neki számolja a kereset.`}),W(J,{label:`Üzenet a kollégáknak (nem kötelező)`,children:W(`input`,{type:`text`,value:n,maxLength:300,placeholder:`pl. lázas vagyok`,onInput:x=>sn(x.currentTarget.value)})}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`submit`,class:`button primary`,disabled:b,children:b?`Küldés…`:`Helyettest kérek`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:cl,children:`Mégse`})]})]})}\nfunction NpKezdo(e){let{admin:adm}=e,{data:t,setData:sd,error:er}=$(`/home`),{busy:b,error:e2,run:run}=q(),[ok,sok]=F(``),[fm,sf]=F(``),act=(path,body,msg)=>{let r=!1;return run(async()=>{sok(``);sd(await H(path,{method:`POST`,body:body??{}}));r=!0;msg&&sok(msg)}).then(()=>r)};if(!t)return er?W(K,{text:er}):W(`p`,{class:`hint`,children:`Betöltés…`});\nlet ma=t.today,mySickToday=t.mySick.find(s=>s.day===ma),openSick=t.allSick.filter(s=>s.status===`open`),filledSick=t.allSick.filter(s=>s.status===`filled`),urlap=(key,d,u,nm)=>fm===key?W(NpBetegUrlap,{day:d,userId:u,name:nm,busy:b,act:act,onClose:()=>sf(``)}):null,\ncancel=(s,label)=>W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>void act(`/sick/${s.id}/cancel`,{},`Visszavontad a kérést.`),children:label}),\nteendo=[];\nif(adm){t.swaps>0&&teendo.push(W(`li`,{children:W(`a`,{href:`#/csere`,children:`${t.swaps} műszakcsere vár a jóváhagyásodra`})},`csere`));openSick.forEach(s=>teendo.push(W(`li`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:`Helyettes kell: `}),`${s.name}, ${NpKezdoNap(s.day,ma)} `,...NpKezdoMunka(s.job,s.time),W(`span`,{class:`hint`,children:s.candidates>0?` Szóltunk ${s.candidates} szabad kollégának, még senki nem vállalta.`:` Nincs szabad kolléga, aki beugorhatna.`})]}),cancel(s,`Visszavonom`)]},s.id)));filledSick.forEach(s=>teendo.push(W(`li`,{children:[W(`strong`,{children:s.filledBy}),` beugrik `,W(`strong`,{children:s.name}),` helyett: ${NpKezdoNap(s.day,ma)}. A beosztás átíródott.`]},s.id)));t.open&&t.team.length>0&&!t.nyitas&&teendo.push(W(`li`,{children:W(`a`,{href:`#/nyitas`,children:`A mai nyitás (tészta, fotó) még nincs beküldve`})},`nyitas`))}\nelse{t.swaps>0&&teendo.push(W(`li`,{children:W(`a`,{href:`#/csere`,children:`Egy kolléga cserét kér tőled`})},`csere`));t.mine&&!mySickToday&&!t.nyitas&&teendo.push(W(`li`,{children:W(`a`,{href:`#/nyitas`,children:`A mai nyitás (tészta, fotó) még nincs beküldve`})},`nyitas`));t.mine&&t.todo&&teendo.push(W(`li`,{children:W(`a`,{href:`#/teendok`,children:`Mai teendők: ${t.todo.done} / ${t.todo.total} kész`})},`teendok`));t.mySick.filter(s=>s.status===`filled`&&s.day!==ma).forEach(s=>teendo.push(W(`li`,{children:[W(`strong`,{children:s.filledBy}),` beugrik helyetted: ${NpKezdoNap(s.day,ma)}.`]},s.id)))}\nlet gombok=adm?[[`beosztas`,`Beosztás`],[`csere`,`Csere`],[`nyitas`,`Nyitás`],[`teendok`,`Teendők`],[`kereset`,`Kereset`],[`csapat`,`Csapat`]]:[[`teendok`,`Teendők`],[`nyitas`,`Nyitás`],[`beosztas`,`Beosztás`],[`csere`,`Csere`],[`kereset`,`Kereset`],[`mikor`,`Mikor dolgoznál?`]];\nlet mai;if(adm)mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma dolgozik`}),!t.open?W(`p`,{children:`Ma zárva vagyunk.`}):t.team.length===0?W(`p`,{class:`hint`,children:`Mára nincs jóváhagyott beosztás.`}):W(`ul`,{class:`kezdo-lista`,children:t.team.map(m=>W(`li`,{children:[W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:m.name}),` `,...NpKezdoMunka(m.job,m.time),m.sick&&W(`span`,{class:`kezdo-beteg`,children:` beteg, helyettest keresünk`})]}),!m.sick&&fm!==`${ma}|${m.id}`&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>{sok(``);sf(`${ma}|${m.id}`)},children:`Beteg lett`})]}),urlap(`${ma}|${m.id}`,ma,m.id,m.name)]},m.id))})]});\nelse if(t.mine)mai=W(`section`,{class:`kezdo-ma kezdo-dolgozol`,children:[W(`h2`,{children:`Ma dolgozol`}),W(`p`,{class:`kezdo-ido`,children:NpKezdoIdo(t.mine.time)||`Ma`}),W(`p`,{children:[W(`span`,{class:`job job-${t.mine.job}`,children:t.mine.job}),t.team.length>1&&[` Veled dolgozik: `,t.team.filter(m=>!m.me).map(m=>`${m.name} (${m.job})`).join(`, `)]]}),mySickToday?W(`div`,{class:`notice`,children:[W(`p`,{children:[`Jelezted, hogy beteg vagy. `,mySickToday.candidates>0?`Szóltunk ${mySickToday.candidates} szabad kollégának, értesítünk, amint valaki elvállalja.`:`Most nincs szabad kolléga, aki beugorhatna. A tulajdonos tud róla.`]}),W(`div`,{class:`swap-buttons`,children:cancel(mySickToday,`Mégis be tudok jönni`)})]}):null]});\nelse{let pot=t.mySick.find(s=>s.day===ma&&s.status===`filled`);mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma nem dolgozol`}),pot?W(`p`,{children:[W(`strong`,{children:pot.filledBy}),` dolgozik helyetted. Jobbulást!`]}):W(`p`,{class:`hint`,children:t.open?(t.hours?`Ma ${NpKezdoOra(t.hours.from)} és ${NpKezdoOra(t.hours.to)} óra között vagyunk nyitva.`:`Ma nyitva vagyunk.`):`Ma zárva vagyunk.`})]})}\nreturn W(y,{children:[W(`div`,{children:[W(`h1`,{children:`Szia, ${t.name}!`}),W(`p`,{class:`hint`,children:`Ma ${X(ma)}, ${Z(ma)}`})]}),W(K,{text:e2}),W(K,{text:ok,kind:`ok`}),t.claimable.map(s=>W(`section`,{class:`notice kezdo-kell`,children:[W(`p`,{children:[W(`strong`,{children:`Helyettes kell! `}),`${s.name} beteg: `,W(`strong`,{children:NpKezdoNap(s.day,ma)}),`, `,...NpKezdoMunka(s.job,s.time)]}),s.note&&W(`p`,{class:`hint`,children:`„${s.note}”`}),W(`div`,{class:`swap-buttons`,children:W(Y,{label:`Beugrom helyette`,primary:!0,disabled:b,ask:!0,title:`Beugrasz ${s.name} helyett?`,text:`${NpKezdoNap(s.day,ma)}${s.time?`, ${NpKezdoIdo(s.time)}`:``} (${s.job}). A beosztás átíródik a nevedre, és ezt a napot neked számolja a kereset.`,onConfirm:()=>void act(`/sick/${s.id}/claim`,{},`Köszönjük! Beírtunk a beosztásba.`)})})]},s.id)),mai,teendo.length>0&&W(`section`,{children:[W(`h2`,{children:adm?`Mi vár rád`:`Teendőid`}),W(`ul`,{class:`kezdo-lista`,children:teendo})]}),adm&&teendo.length===0&&W(`section`,{children:[W(`h2`,{children:`Mi vár rád`}),W(`p`,{class:`hint`,children:`Most nincs teendőd.`})]}),!adm&&W(`section`,{children:[W(`h2`,{children:`Következő napjaid`}),t.next.length===0?W(`p`,{class:`hint`,children:`A jóváhagyott beosztásban most nincs több napod.`}):W(`ul`,{class:`kezdo-lista`,children:t.next.map(n=>W(`li`,{children:[W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:[W(`strong`,{children:`${X(n.day)}, ${Z(n.day)}`}),` `,...NpKezdoMunka(n.job,n.time),n.sickId&&W(`span`,{class:`kezdo-beteg`,children:` helyettest keresünk`})]}),n.sickId&&cancel({id:n.sickId},`Visszavonom`)]})]},n.day))})]}),W(`nav`,{class:`kezdo-gombok`,\"aria-label\":`Gyors elérés`,children:gombok.map(([id,l])=>W(`a`,{class:`button outline`,href:`#/${id}`,children:l},id))})]})}\nfunction NpSajatNap({day:d}){let[o,so]=F(!1),[s,ss]=F(null),[fm,sf]=F(!1),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),pick=h=>ss(h.mySick.find(x=>x.day===d&&x.status===`open`)??null),act=(path,body,msg)=>{let r=!1;return run(async()=>{sok(``);pick(await H(path,{method:`POST`,body:body??{}}));r=!0;msg&&sok(msg)}).then(()=>r)};return W(`details`,{class:`np-egyeb`,onToggle:x=>{let v=x.currentTarget.open;so(v);v&&H(`/home`).then(pick,()=>void 0)},children:[W(`summary`,{children:`Egyéb`}),o&&W(`div`,{class:`np-egyeb-tartalom`,children:[W(`a`,{href:`#/csere`,children:`Cserét kérek erre a napra`}),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),s?W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:`Helyettest keresünk erre a napra.`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>void act(`/sick/${s.id}/cancel`,{},`Visszavontad a kérést.`),children:`Mégis be tudok jönni`})]}):fm?W(NpBetegUrlap,{day:d,busy:b,act:act,onClose:()=>sf(!1)}):W(`button`,{type:`button`,class:`button quiet np-beteg-gomb`,onClick:()=>{sok(``);sf(!0)},children:`Beteg vagyok, helyettes kell`})]})]})}\nfunction NpBetegJelzo(e){let[t,n]=F(null);I(()=>{H(`/sick/count`).then(n,()=>void 0)},[e.page]);return t&&t.count>0&&e.page!==`kezdolap`?W(`p`,{class:`notice`,children:[t.admin?`${t.count} beteg kollégához még nincs helyettes. `:`Helyettes kell: ${t.first.name} beteg (${t.first.day===R()?`ma`:X(t.first.day)}). `,W(`a`,{href:`#/kezdolap`,children:`Megnézem`})]}):null}\nvar Wn=document.querySelector(`#app`);"], ["h=m.find(e=>e.id===i)?.id??m[0]?.id", "h=(m.unshift({id:`kezdolap`,label:`Kezdőlap`}),m.find(e=>e.id===i)?.id??m[0]?.id)"], ["h===`nyitas`&&W(NpNyitas,{admin:p}),", "h===`nyitas`&&W(NpNyitas,{admin:p}),h===`kezdolap`&&W(NpKezdo,{admin:p}),"], ["W(NpCsereJelzo,{page:h}),", "W(NpCsereJelzo,{page:h}),W(NpBetegJelzo,{page:h}),"], ["W(`ul`,{class:`plan`,children:(i?s:n.days).map(e=>W(`li`,{class:e.team.some(e=>e.me)?`plan-day plan-mine`:`plan-day`,children:W(`div`,{class:`plan-head`,children:[W(`span`,{class:`plan-date`,children:[X(e.day),W(`span`,{children:[Z(e.day),!(e.closed&&e.team.length===0)&&`, ${an[e.kind]}`]})]}),W(`span`,{class:`plan-team`,children:[e.team.map(e=>W(`span`,{children:[e.me?W(`strong`,{children:`Te`}):e.name,`, `,e.job]},`${e.name}-${e.job}`)),e.team.length===0&&W(`span`,{class:`hint`,children:e.closed?`zárva`:`nincs beosztás`})]})]})},e.day))})]})}", "W(`ul`,{class:`plan`,children:(i?s:n.days).map(e=>W(`li`,{class:e.team.some(e=>e.me)?`plan-day plan-mine`:`plan-day`,children:[W(`div`,{class:`plan-head`,children:[W(`span`,{class:`plan-date`,children:[X(e.day),W(`span`,{children:[Z(e.day),!(e.closed&&e.team.length===0)&&`, ${an[e.kind]}`]})]}),W(`span`,{class:`plan-team`,children:[e.team.map(e=>W(`span`,{children:[e.me?W(`strong`,{children:`Te`}):e.name,`, `,e.job]},`${e.name}-${e.job}`)),e.team.length===0&&W(`span`,{class:`hint`,children:e.closed?`zárva`:`nincs beosztás`})]})]}),e.team.some(m=>m.me)&&e.day>=R()&&W(NpSajatNap,{day:e.day})]},e.day))})]})}"]];
 var CSS_KEZDO = ".kezdo-ma,.kezdo-kell{display:grid;gap:.5rem}.kezdo-ma p,.kezdo-kell p{margin:0}.kezdo-dolgozol{border:2px solid var(--zold);border-radius:8px;padding:1rem}.kezdo-ido{font-size:1.5rem;font-weight:700;font-family:Sansita,Asap Variable,sans-serif}.kezdo-ma .button,.kezdo-kell .button{width:auto}.kezdo-lista{list-style:none;margin:0;padding:0;display:grid;gap:.5rem}.kezdo-lista>li{border:1px solid var(--vonal);border-radius:6px;padding:.625rem .75rem;display:block}.kezdo-lista>li>*+*{margin-top:.5rem}.kezdo-sor{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}.kezdo-sor .button{width:auto;min-height:2.5rem;padding:.25rem .75rem}.kezdo-beteg{color:var(--paradicsom);font-weight:600}.kezdo-urlap{display:grid;gap:.75rem}.np-egyeb{margin-top:.25rem;padding:0 .75rem .5rem}.np-egyeb summary{cursor:pointer;color:var(--szurke);font-size:.9375rem;padding:.25rem 0}.np-egyeb-tartalom{display:grid;gap:.75rem;padding:.5rem 0}.np-beteg-gomb{width:auto;justify-self:start;color:var(--paradicsom);min-height:2.5rem;padding:.25rem 0}.kezdo-gombok{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.625rem}.kezdo-gombok .button{max-width:none;min-height:3.5rem}.kezdo-kell{border-left:4px solid var(--paradicsom)}";
+/** Műszak indítása / befejezése a kezdőlapon, késés, korai távozás és túlóra a keresetnél. */
+var FRONT_PATCHES_MUSZAK = [["var Wn=document.querySelector(`#app`);", "function NpPerc(m){let h=Math.floor(m/60),p=m%60;return h>0?`${h} óra${p>0?` ${p} perc`:``}`:`${p} perc`}\nasync function NpHely(){if(!(`geolocation`in navigator))throw Error(`Ez a telefon vagy böngésző nem tudja megmondani a helyedet.`);return await new Promise((ok,no)=>navigator.geolocation.getCurrentPosition(p=>ok({lat:p.coords.latitude,lng:p.coords.longitude,accuracy:p.coords.accuracy}),e=>no(Error(e.code===1?`Nem engedélyezted, hogy az app lássa a helyedet. Engedélyezd a telefon beállításaiban (iPhone-on: Beállítások › Adatvédelem › Helymeghatározás), majd próbáld újra.`:`Nem sikerült megállapítani a helyedet. Kapcsold be a helymeghatározást, és próbáld újra.`)),{enableHighAccuracy:!0,timeout:2e4,maximumAge:0}))}\nfunction NpMuszakSorok(r){return[W(`p`,{children:[`Elkezdted: `,W(`strong`,{children:r.in}),r.late>0?W(`span`,{class:`pay-keses`,children:[` · késés: `,NpPerc(r.late)]}):r.planFrom?` · időben`:null]}),r.out?W(`p`,{children:[`Befejezted: `,W(`strong`,{children:r.out}),r.early>0&&W(`span`,{class:`pay-keses`,children:[` · korai távozás: `,NpPerc(r.early)]}),r.overtime>0&&W(`span`,{class:`pay-tulora`,children:[` · túlóra: `,NpPerc(r.overtime),`, hozzáadjuk a keresetedhez`]}),r.remote&&W(`span`,{class:`hint`,children:` · nem a pizzériában zártad le, túlóra nem számít`})]}):null]}\nfunction NpMuszak(e){let{c:c,sd:sd}=e,r=c.record,[cf,scf]=F(null),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),\nstart=()=>void run(async()=>{sok(``);let p=await NpHely();sd(await H(`/clock/start`,{method:`POST`,body:p}));sok(`Elindítottad a műszakot. Jó munkát!`)}),\nend=rm=>void run(async()=>{sok(``);let p=null;if(!rm){try{p=await NpHely()}catch(x){scf({err:x.message});return}}let d=await H(`/clock/end`,{method:`POST`,body:{...(p??{}),remote:!!rm}});if(d.confirm){scf(d.confirm);return}scf(null);sd(d);sok(`Befejezted a műszakot. Köszönjük!`)});\nif(!r&&!c.placeSet)return null;\nreturn W(`div`,{class:`kezdo-muszak`,children:[r&&r.day!==R()&&W(`p`,{class:`hint`,children:`Tegnapi műszak:`}),r&&NpMuszakSorok(r),W(K,{text:er}),W(K,{text:ok,kind:`ok`}),\n!r&&W(`button`,{type:`button`,class:`button primary kezdo-nagy`,disabled:b,onClick:start,children:b?`Hely ellenőrzése…`:`Műszak indítása`}),\n!r&&W(`p`,{class:`hint`,children:`Amikor megérkeztél, nyomd meg. A telefon egyszer megnézi, hogy a pizzériában vagy-e.`}),\nr&&r.open&&!cf&&W(`button`,{type:`button`,class:`button primary kezdo-nagy`,disabled:b,onClick:()=>end(!1),children:b?`Hely ellenőrzése…`:`Műszak befejezése`}),\ncf&&W(`div`,{class:`notice`,children:[W(`p`,{children:cf.err?`${cf.err} Lezárod hely nélkül?`:`Most kb. ${cf.distance} m-re vagy a pizzériától. Lezárod így is?`}),W(`p`,{class:`hint`,children:`Ha nem a pizzériában zárod le, a túlórát nem számolja a program.`}),W(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button primary`,disabled:b,onClick:()=>end(!0),children:`Igen, lezárom`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>scf(null),children:`Mégse`})]})]})]})}\nfunction NpMuszakRovid(m){return[`érkezett ${m.in}`,m.late>0?`, késés ${NpPerc(m.late)}`:``,m.out?`, elment ${m.out}`:``,m.early>0?`, korán ment el (${NpPerc(m.early)})`:``,m.overtime>0?`, túlóra ${NpPerc(m.overtime)}`:``,m.remote?`, nem a pizzériában zárta le`:``].join(``)}\nfunction NpHelyBeall(e){let{place:p,sd:sd}=e,[rad,srad]=F(String(p?.radius??50)),[co,sco]=F(``),[ok,sok]=F(``),{busy:b,error:er,run:run}=q(),\nsave=(h,msg)=>void run(async()=>{sok(``);let x=await h();sd(await H(`/admin/clock/place`,{method:`PUT`,body:{...x,radius:Math.round(Number(rad))}}));sok(msg(x))}),\nkezi=async()=>{let m=co.replace(/\\s/g,``).match(/^(-?\\d{1,2}(?:\\.\\d+)?),(-?\\d{1,3}(?:\\.\\d+)?)$/);if(!m)throw Error(`Így írd be: 47.4979, 19.0402 (szélesség, hosszúság, ponttal).`);return{lat:Number(m[1]),lng:Number(m[2]),accuracy:0}};\nreturn W(`details`,{class:`np-hely`,open:!p,children:[W(`summary`,{children:p?`Műszak indítása: a pizzéria helye beállítva (${p.radius} m-en belül)`:`Műszak indítása: állítsd be a pizzéria helyét`}),W(`div`,{class:`np-egyeb-tartalom`,children:[\nW(`p`,{class:`hint`,children:`A dolgozók itt, a kezdőlapon nyomják meg a „Műszak indítása” gombot, amikor megérkeztek, és a „Műszak befejezése” gombot, amikor elmennek. A telefon csak ekkor nézi meg egyszer a helyüket, és csak a pizzéria közelében enged. A késést és a korai távozást látod, de nem vonjuk le. A zárás utáni túlórát arányosan hozzáadjuk a keresethez, külön feltüntetve.`}),\np&&W(`p`,{children:[W(`a`,{href:`https://www.google.com/maps?q=${p.lat},${p.lng}`,target:`_blank`,rel:`noreferrer`,children:`Megnézem a térképen, hova van állítva`})]}),\nW(J,{label:`Milyen közel kell lenniük? (méter)`,hint:`Az 50 méter általában jó. Ha bent a pizzériában nem engedi, emeld meg.`,children:W(`input`,{type:`number`,min:20,max:500,step:10,value:rad,onInput:x=>srad(x.currentTarget.value)})}),\nW(K,{text:er}),W(K,{text:ok,kind:`ok`}),\nW(`button`,{type:`button`,class:`button primary`,disabled:b,onClick:()=>save(NpHely,x=>`Elmentettem a pizzéria helyét (a telefon pontossága kb. ${Math.round(x.accuracy)} m volt).`),children:b?`Mentés…`:`Most a pizzériában vagyok, ez a hely`}),\nW(J,{label:`Vagy írd be a koordinátát`,hint:`Google Térképen nyomd hosszan a pizzériát, és másold ide a megjelenő két számot.`,children:W(`input`,{type:`text`,inputMode:`decimal`,value:co,placeholder:`47.4979, 19.0402`,onInput:x=>sco(x.currentTarget.value)})}),\nW(`div`,{class:`swap-buttons`,children:[W(`button`,{type:`button`,class:`button outline`,disabled:b||!co.trim(),onClick:()=>save(kezi,()=>`Elmentettem a pizzéria helyét.`),children:`Koordináta mentése`}),p&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>save(async()=>({lat:p.lat,lng:p.lng,accuracy:0}),()=>`Elmentettem a távolságot.`),children:`Csak a távolságot mentem`})]})]})]})}\nfunction NpMunkaido(e){if(!e.clockIn)return[];let s=(c,t)=>W(`span`,{class:`pay-note ${c}`,children:t});return[s(``,`Érkezett ${e.clockIn}${e.clockOut?`, elment ${e.clockOut}`:`, a műszakot nem zárta le`}`),e.lateMinutes>0&&s(`pay-keses`,`Késés: ${NpPerc(e.lateMinutes)} (nincs levonva)`),e.earlyMinutes>0&&s(`pay-keses`,`Korai távozás: ${NpPerc(e.earlyMinutes)} (nincs levonva)`),e.overtimeMinutes>0&&s(`pay-tulora`,`Túlóra: ${NpPerc(e.overtimeMinutes)}, +${G(e.overtimePay)} (benne van az összegben)`),e.clockRemote&&s(``,`Nem a pizzériában zárta le, ezért túlóra nem számít.`)]}\nvar Wn=document.querySelector(`#app`);"], ["mySickToday?W(`div`,{class:`notice`,children:[W(`p`,{children:[`Jelezted, hogy beteg vagy. `", "!mySickToday&&W(NpMuszak,{c:t.clock,sd:sd}),mySickToday?W(`div`,{class:`notice`,children:[W(`p`,{children:[`Jelezted, hogy beteg vagy. `"], ["mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma nem dolgozol`}),", "mai=W(`section`,{class:`kezdo-ma`,children:[W(`h2`,{children:`Ma nem dolgozol`}),t.clock?.record?.open&&W(NpMuszak,{c:t.clock,sd:sd}),"], ["m.sick&&W(`span`,{class:`kezdo-beteg`,children:` beteg, helyettest keresünk`})]})", "m.sick&&W(`span`,{class:`kezdo-beteg`,children:` beteg, helyettest keresünk`}),!m.sick&&t.clock?.placeSet&&W(`span`,{class:`hint kezdo-ora`,children:m.clock?NpMuszakRovid(m.clock):`még nem indította el a műszakot`})]})"], ["),mai,teendo.length>0&&", "),mai,adm&&W(NpHelyBeall,{place:t.clock?.place,sd:sd},JSON.stringify(t.clock?.place??null)),teendo.length>0&&"], ["e.note&&W(`span`,{class:`pay-note`,children:e.note})]})]})}", "e.note&&W(`span`,{class:`pay-note`,children:e.note}),...NpMunkaido(e)]})]})}"], ["e.total-e.adjustments]]", "e.total-e.adjustments-(e.overtimePay??0)]]"], ["e.adjustments!==0&&W(`div`,{children:[W(`dt`,{children:`Pótlék és levonás`})", "(e.overtimePay??0)>0&&W(`div`,{children:[W(`dt`,{children:`Túlóra (${NpPerc(e.overtimeMinutes)})`}),W(`dd`,{children:G(e.overtimePay)})]}),(e.lateMinutes??0)>0&&W(`div`,{children:[W(`dt`,{children:`Késés: ${e.lateCount} alkalom, összesen`}),W(`dd`,{children:[NpPerc(e.lateMinutes),` (nincs levonva)`]})]}),(e.earlyMinutes??0)>0&&W(`div`,{children:[W(`dt`,{children:`Korai távozás: ${e.earlyCount} alkalom, összesen`}),W(`dd`,{children:[NpPerc(e.earlyMinutes),` (nincs levonva)`]})]}),e.adjustments!==0&&W(`div`,{children:[W(`dt`,{children:`Pótlék és levonás`})"], ["return e.hours===null?t:`${t}, ${Vt(e.hours)}`}function $t(", "e.hours!==null&&(t+=`, ${Vt(e.hours)}`);(e.overtimeMinutes??0)>0&&(t+=`, túlóra ${NpPerc(e.overtimeMinutes)}`);(e.lateCount??0)>0&&(t+=`, ${e.lateCount}× késett`);(e.earlyCount??0)>0&&(t+=`, ${e.earlyCount}× korán ment el`);return t}function $t("]];
+var CSS_MUSZAK = ".kezdo-muszak{display:grid;gap:.5rem;margin-top:.25rem}.kezdo-ma .kezdo-nagy{width:100%;max-width:none;min-height:3.5rem;font-size:1.125rem}.pay-keses{color:var(--paradicsom)}.pay-note.pay-keses{color:var(--paradicsom)}.pay-tulora,.pay-note.pay-tulora{color:#2f6b2f;font-weight:600}.kezdo-ora{display:block;font-size:.875rem}.np-hely{border:1px solid var(--vonal);border-radius:6px;padding:.5rem .75rem}.np-hely summary{cursor:pointer;font-weight:600}.np-hely .button{width:auto}.np-hely[open] summary{margin-bottom:.25rem}";
 var CSS_FILE = "/assets/index-DLL1E4Mc.css";
 var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{color:#7a4b00;background:#fde9c4;border-color:#f3c77a}.mark-afternoon:after{content:\"D\"}.job-délutános{color:#7a4b00;background:#fde9c4}.swap-list{gap:.75rem;margin:0;padding:0;list-style:none;display:grid}.swap-item{border:1px solid #d9d4c7;border-radius:6px;gap:.25rem;padding:.75rem .875rem;display:grid}.swap-item p{margin:0}.swap-status{font-size:.875rem;font-weight:600;color:#5b5548}.swap-waiting .swap-status{color:#7a4b00}.swap-approved .swap-status{color:#2f6b2f}.swap-buttons{flex-wrap:wrap;gap:.5rem;margin-top:.25rem;display:flex}.swap-buttons .button{width:auto;min-height:2.75rem}.swap-form{gap:1rem;display:grid}.nz-time{display:flex;align-items:center;gap:.4rem;margin:.35rem 0;min-width:0}.nz-time input{padding-left:.5rem;padding-right:.25rem}.nz-time>span{flex:0 0 5.5rem}.nz-time input{flex:1 1 0;min-width:0;width:auto}";
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -2484,7 +2681,7 @@ app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
