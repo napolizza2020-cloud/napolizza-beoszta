@@ -55,6 +55,14 @@ function parseEmployee(body) {
 		isPizzaiolo,
 		isPultos
 	};
+	// A csak pultosoknál nem kell keresetet megadni; az adatbázis miatt 0 Ft-os óradíjként tároljuk.
+	if (!isPizzaiolo) return {
+		...base,
+		payType: "hourly",
+		longDayRate: null,
+		shortDayRate: null,
+		hourlyRate: 0
+	};
 	if (body["payType"] === "daily") return {
 		...base,
 		payType: "daily",
@@ -114,6 +122,10 @@ function addDays(day, count) {
 	return new Date(Date.parse(`${day}T00:00:00Z`) + count * DAY_MS$1).toISOString().slice(0, 10);
 }
 // src/lib/month-rates.ts
+/** A következő hónap: akiből csak pultos lesz, annak a folyó hónapban már megkeresett bére ne vesszen el. */
+function nextMonth() {
+	return addDays(`${today().slice(0, 7)}-28`, 4).slice(0, 7);
+}
 /** Jóváhagyáskor rögzíti a hónap díjait azoknak, akiknél még nincs. A tulajdonosnak nincs díja. */
 function saveMonthRates(db, month) {
 	return db.prepare(`INSERT OR IGNORE INTO month_rates
@@ -122,11 +134,11 @@ function saveMonthRates(db, month) {
 				(SELECT hours FROM staffing WHERE kind = 'short')
 			 FROM users WHERE role = 'employee' AND id IN (SELECT user_id FROM assignments WHERE day BETWEEN ?1 || '-01' AND ?1 || '-31')`).bind(month);
 }
-/** Az új díj a folyó hónaptól érvényes, a korábbi hónapok változatlanok maradnak. */
-function updateMonthRates(db, userId) {
+/** Az új díj a folyó hónaptól érvényes, a korábbi hónapok változatlanok maradnak. from: az első hónap, amelyre vonatkozik. */
+function updateMonthRates(db, userId, from = today().slice(0, 7)) {
 	return db.prepare(`UPDATE month_rates SET (pay_type, long_day_rate, short_day_rate, hourly_rate) =
 				(SELECT pay_type, long_day_rate, short_day_rate, hourly_rate FROM users WHERE id = ?1)
-			 WHERE user_id = ?1 AND month >= ?2`).bind(userId, today().slice(0, 7));
+			 WHERE user_id = ?1 AND month >= ?2`).bind(userId, from);
 }
 // src/lib/password.ts
 var N = 2 ** 15;
@@ -167,6 +179,11 @@ async function burnPasswordCheck(password) {
 	await derive(password, randomBytes(16), N, R, P);
 }
 // src/lib/users.ts
+/** Akinél csak a pultos munkakör van bejelölve: szűkített nézetet kap, és nem számolunk neki keresetet. */
+function onlyPultos(row) {
+	return row.role === "employee" && row.is_pultos === 1 && row.is_pizzaiolo === 0;
+}
+var ONLY_PULTOS_SQL = "(role = 'employee' AND is_pultos = 1 AND is_pizzaiolo = 0)";
 function toProfile(row) {
 	return {
 		id: row.id,
@@ -227,7 +244,7 @@ var employees = new Hono().get("/", async (c) => {
 	const input = parseEmployee(body);
 	const level = "pizzaLevel" in body ? parseLevel(body["pizzaLevel"]) : void 0;
 	await usernameGuard(c.env.DB.batch([c.env.DB.prepare(`UPDATE users SET name = ?, username = ?, is_pizzaiolo = ?, is_pultos = ?, pay_type = ?,
-					long_day_rate = ?, short_day_rate = ?, hourly_rate = ? WHERE id = ?`).bind(input.name, input.username, Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, id), updateMonthRates(c.env.DB, id)]));
+					long_day_rate = ?, short_day_rate = ?, hourly_rate = ? WHERE id = ?`).bind(input.name, input.username, Number(input.isPizzaiolo), Number(input.isPultos), input.payType, input.longDayRate, input.shortDayRate, input.hourlyRate, id), updateMonthRates(c.env.DB, id, input.isPizzaiolo ? void 0 : nextMonth())]));
 	if (level !== void 0) await saveLevel(c.env.DB, id, level, input.isPizzaiolo);
 	return c.json(await withLevel(c.env.DB, toProfile(await findEmployee(c.env.DB, id))));
 }).post("/:id/password", async (c) => {
@@ -1140,14 +1157,15 @@ var chatName = (body) => {
 	if (name.length < 2 || name.length > 60) fail("A csoport neve 2 és 60 karakter közötti legyen.");
 	return name;
 };
+/** Akik használják az Üzeneteket (a csak pultosok nem látják). */
 async function activePeople(db) {
-	const { results } = await db.prepare("SELECT id, name FROM users WHERE archived_at IS NULL ORDER BY name COLLATE NOCASE").all();
+	const { results } = await db.prepare(`SELECT id, name FROM users WHERE archived_at IS NULL AND NOT ${ONLY_PULTOS_SQL} ORDER BY name COLLATE NOCASE`).all();
 	return results;
 }
 async function chatMemberIds(db, room) {
 	if (room.kind === "team") return (await activePeople(db)).map((row) => row.id);
 	const { results } = await db.prepare(`SELECT m.user_id FROM chat_members m JOIN users u ON u.id = m.user_id
-		WHERE m.room_id = ? AND m.member = 1 AND u.archived_at IS NULL`).bind(room.id).all();
+		WHERE m.room_id = ? AND m.member = 1 AND u.archived_at IS NULL AND NOT ${ONLY_PULTOS_SQL}`).bind(room.id).all();
 	return results.map((row) => row.user_id);
 }
 /** A szoba, ha a felhasználó benne van; különben hiba. */
@@ -1304,7 +1322,7 @@ var chat = new Hono().get("/", async (c) => c.json(await readChatList(c.env.DB, 
 	await ensureChatTables(c.env.DB);
 	const user = c.get("user");
 	const otherId = text(await readBody(c), "userId");
-	const other = await c.env.DB.prepare("SELECT id FROM users WHERE id = ? AND archived_at IS NULL").bind(otherId).first();
+	const other = await c.env.DB.prepare(`SELECT id FROM users WHERE id = ? AND archived_at IS NULL AND NOT ${ONLY_PULTOS_SQL}`).bind(otherId).first();
 	if (!other || other.id === user.id) return fail("Nincs ilyen kolléga.", 404);
 	const key = [user.id, other.id].sort().join("|");
 	const found = await c.env.DB.prepare("SELECT id FROM chat_rooms WHERE dm_key = ?").bind(key).first("id");
@@ -1842,7 +1860,8 @@ async function readPay(db, month, users, only) {
 				id: user.id,
 				name: user.name,
 				archived: user.archived_at !== null,
-				ratesDiffer: JSON.stringify(used) !== JSON.stringify(current),
+				onlyPultos: onlyPultos(user),
+				ratesDiffer: !onlyPultos(user) && JSON.stringify(used) !== JSON.stringify(current),
 				pay: monthPay(used, days, own, now, openingHours, clocks),
 				payouts,
 				paid: sum(payouts.map((row) => row.amount))
@@ -1856,7 +1875,7 @@ async function readTeam(db, month) {
 	const team = await readPay(db, month, users);
 	return {
 		...team,
-		people: team.people.filter((person) => !person.archived || person.pay.lines.length > 0 || person.payouts.length > 0).toSorted((a, b) => collator.compare(a.name, b.name))
+		people: team.people.filter((person) => person.payouts.length > 0 || (person.onlyPultos ? person.pay.total !== 0 : !person.archived || person.pay.lines.length > 0)).toSorted((a, b) => collator.compare(a.name, b.name))
 	};
 }
 /** Kizárólag a bejelentkezett alkalmazott saját keresete. */
@@ -2988,8 +3007,9 @@ async function readHome(db, user) {
 		time: time(day, row.job),
 		me: row.user_id === user.id,
 		sick: Boolean(sickOf(day, row.user_id)),
+		noClock: users.some((other) => other.id === row.user_id && onlyPultos(other)),
 		clock: admin || row.user_id === user.id ? clockOf(row.user_id) : null,
-		lateNow: admin && place && !clockOf(row.user_id) && !sickOf(day, row.user_id) && lateNow(time(day, row.job))
+		lateNow: admin && place && !users.some((other) => other.id === row.user_id && onlyPultos(other)) && !clockOf(row.user_id) && !sickOf(day, row.user_id) && lateNow(time(day, row.job))
 	})).toSorted((a, b) => (a.time?.from ?? "").localeCompare(b.time?.from ?? "") || collator.compare(a.job, b.job) || collator.compare(a.name, b.name));
 	const mine = todayTeam.find((row) => row.me) ?? null;
 	const next = [];
@@ -3037,10 +3057,15 @@ async function notifySick(db, row, event, claimerId) {
 	if (event === "open") {
 		await ensureSickTable(db);
 		const [{ results: users }, byDay] = await Promise.all([db.prepare("SELECT * FROM users").all(), readFutureShifts(db)]);
-		const free = sickCandidates(users, byDay, row).map((user) => user.id);
+		const candidates = sickCandidates(users, byDay, row);
+		const free = candidates.map((user) => user.id);
 		const set = hoursOn(await readOpeningHours(db).catch(() => [DEFAULT_HOURS]), row.day);
 		const span = row.job === "délutános" ? set.delutanos : set.hours[weekday(row.day)];
-		await notifyUsers(db, free, { title: "Helyettes kell", body: `${name} beteg, helyettest keres: ${day}, ${row.job}${span ? `, ${timeLabel(span)}` : ""}. Be tudsz ugrani?`, url });
+		const message = { title: "Helyettes kell", body: `${name} beteg, helyettest keres: ${day}, ${row.job}${span ? `, ${timeLabel(span)}` : ""}. Be tudsz ugrani?` };
+		await Promise.all([
+			notifyUsers(db, candidates.filter((user) => !onlyPultos(user)).map((user) => user.id), { ...message, url }),
+			notifyUsers(db, candidates.filter(onlyPultos).map((user) => user.id), { ...message, url: "/#/beosztas" })
+		]);
 		const admins = (await adminIds(db)).filter((id) => id !== row.created_by);
 		return notifyUsers(db, admins, { title: "Betegség miatt helyettes kell", body: `${name} nem tud jönni: ${day}. ${free.length > 0 ? `Szóltam ${free.length} szabad kollégának.` : "Most nincs szabad kolléga, aki beugorhatna."}`, url });
 	}
@@ -3204,12 +3229,13 @@ async function lateWatch(db, now = new Date()) {
 		readOpeningHours(db).catch(() => [DEFAULT_HOURS]),
 		db.prepare("SELECT user_id FROM shift_clock WHERE day = ?").bind(day).all(),
 		db.prepare("SELECT user_id FROM sick_requests WHERE day = ? AND status = 'open'").bind(day).all(),
-		db.prepare("SELECT id, name FROM users").all()
+		db.prepare("SELECT * FROM users").all()
 	]);
 	const minute = clockTime(now.getTime(), day).minute;
 	const admins = await adminIds(db);
 	let sent = 0;
 	for (const row of byDay.get(day) ?? []) {
+		if (users.some((u) => u.id === row.user_id && onlyPultos(u))) continue;
 		if (started.some((r) => r.user_id === row.user_id) || sickRows.some((r) => r.user_id === row.user_id)) continue;
 		const time = shiftTime(openingHours, day, row.job);
 		if (!time || minute < minutes(time.from) + LATE_ALERT || minute >= minutes(time.to)) continue;
@@ -3331,10 +3357,11 @@ async function readMailConfig(db) {
 function escapeHtml(value) {
 	return String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[ch]);
 }
-function inviteMail(name, link) {
+function inviteMail(name, link, pultos = false) {
+	const sees = pultos ? "a beosztásodat, itt jelölöd be, mikor dolgoznál, és itt tudsz műszakot cserélni" : "a beosztásodat, a teendőket és a keresetedet";
 	const subject = "Meghívó a Napolizza beosztás appba";
-	const text = `Szia ${name}!\n\nMeghívtunk a Napolizza beosztás appba. Itt látod majd a beosztásodat, a teendőket és a keresetedet.\n\nA regisztrációhoz nyisd meg ezt a linket, és válassz magadnak felhasználónevet és jelszót:\n${link}\n\nA link ${INVITE_DAYS} napig érvényes, és csak egyszer használható.\n\nNapolizza`;
-	const html = `<div style="font-family:Arial,sans-serif;font-size:16px;line-height:1.5;color:#222;max-width:520px"><p>Szia ${escapeHtml(name)}!</p><p>Meghívtunk a <strong>Napolizza beosztás</strong> appba. Itt látod majd a beosztásodat, a teendőket és a keresetedet.</p><p>A regisztrációhoz nyomd meg a gombot, és válassz magadnak felhasználónevet és jelszót:</p><p><a href="${escapeHtml(link)}" style="display:inline-block;background:#1f6b3a;color:#fff;text-decoration:none;padding:12px 22px;border-radius:24px;font-weight:bold">Regisztrálok</a></p><p style="font-size:14px;color:#555">Ha a gomb nem működik, másold be ezt a címet a böngészőbe:<br>${escapeHtml(link)}</p><p style="font-size:14px;color:#555">A link ${INVITE_DAYS} napig érvényes, és csak egyszer használható.</p><p>Napolizza</p></div>`;
+	const text = `Szia ${name}!\n\nMeghívtunk a Napolizza beosztás appba. Itt látod majd ${sees}.\n\nA regisztrációhoz nyisd meg ezt a linket, és válassz magadnak felhasználónevet és jelszót:\n${link}\n\nA link ${INVITE_DAYS} napig érvényes, és csak egyszer használható.\n\nNapolizza`;
+	const html = `<div style="font-family:Arial,sans-serif;font-size:16px;line-height:1.5;color:#222;max-width:520px"><p>Szia ${escapeHtml(name)}!</p><p>Meghívtunk a <strong>Napolizza beosztás</strong> appba. Itt látod majd ${sees}.</p><p>A regisztrációhoz nyomd meg a gombot, és válassz magadnak felhasználónevet és jelszót:</p><p><a href="${escapeHtml(link)}" style="display:inline-block;background:#1f6b3a;color:#fff;text-decoration:none;padding:12px 22px;border-radius:24px;font-weight:bold">Regisztrálok</a></p><p style="font-size:14px;color:#555">Ha a gomb nem működik, másold be ezt a címet a böngészőbe:<br>${escapeHtml(link)}</p><p style="font-size:14px;color:#555">A link ${INVITE_DAYS} napig érvényes, és csak egyszer használható.</p><p>Napolizza</p></div>`;
 	return { subject, text, html };
 }
 /** A tulajdonos Gmail-fiókjában futó Google Apps Script küldi a levelet. Ha nincs beállítva, false. */
@@ -3377,10 +3404,10 @@ async function createInviteLink(c, row) {
 	const now = Date.now();
 	await c.env.DB.prepare("UPDATE invites SET token_hash = ?, created_at = ?, expires_at = ? WHERE id = ?").bind(await digest(token), now, now + INVITE_DAYS * DAY_MS$1, row.id).run();
 	const link = `${new URL(c.req.url).origin}/meghivo/${token}`;
-	const result = await sendMail(c.env.DB, row.email, inviteMail(row.name, link));
+	const result = await sendMail(c.env.DB, row.email, inviteMail(row.name, link, row.is_pizzaiolo === 0));
 	await c.env.DB.prepare("UPDATE invites SET mail_status = ? WHERE id = ?").bind(result.sent ? "sent" : result.reason, row.id).run();
 	const fresh = await c.env.DB.prepare("SELECT * FROM invites WHERE id = ?").bind(row.id).first();
-	return { ...inviteView(fresh), link, sent: result.sent, mail: inviteMail(row.name, link) };
+	return { ...inviteView(fresh), link, sent: result.sent, mail: inviteMail(row.name, link, row.is_pizzaiolo === 0) };
 }
 var invitesAdmin = new Hono().get("/", async (c) => {
 	await inviteSchema(c.env.DB);
@@ -3578,6 +3605,12 @@ api.use(async (c, next) => {
 	if (c.get("user").must_change_password === 1) fail("Előbb változtasd meg a jelszavadat.", 403);
 	await next();
 });
+/** A csak pultos ezeket éri el: beosztás, mikor dolgoznál, csere, és ami ezekhez kell (betegség miatti helyettes, értesítések, bemutató). */
+var PULTOS_PATHS = /^\/api\/(schedule|availability|swaps|sick|home|push|bemutato)(\/|$)/;
+api.use(async (c, next) => {
+	if (onlyPultos(c.get("user")) && !PULTOS_PATHS.test(c.req.path)) fail("Ehhez nincs jogosultságod.", 403);
+	await next();
+});
 api.route("/availability", myAvailability);
 api.route("/schedule", approvedSchedule);
 api.route("/pay", myPay);
@@ -3727,11 +3760,94 @@ var CSS_MEGHIVO = ".np-kod{background:#f4f1ea;border:1px solid #e2ddd0;border-ra
 /** Pizza-reflex játék (menü: Játék). Forrás: tools/jatek/front.js + front.css, beágyazva: tools/jatek/embed.py */
 var FRONT_PATCHES_JATEK = [["m.push({id:`sugo`,label:`Súgó`})", "m.push({id:`jatek`,label:`Játék`},{id:`sugo`,label:`Súgó`})"], ["h===`sugo`&&W(NpSugo,{admin:p}),", "h===`sugo`&&W(NpSugo,{admin:p}),h===`jatek`&&W(NpJatekok,{}),"], ["];\nreturn T.filter(x=>x.w)}", ",\n{c:`Alapok`,w:1,t:`Milyen játékok vannak? Mi az a Pizza-reflex?`,l:[`A Játék menüben (a „Több” alatt) két játék van: a Pizza-reflex és a Blackjack. A Pizza-reflex egy rövid reflexjáték a csapatnak.`,`30 másodperc alatt kapd el a felbukkanó pizzákat. Az égett pizzát és az ananászt hagyd ki, mert pontlevonás jár érte.`,`A ranglistán látod a heti és a minden idők legjobbjait. Ha valaki elveszi tőled a heti első helyet, szól a telefonod.`],o:`jatek`}];\nreturn T.filter(x=>x.w)}"], ["uzenetek:`Üzenetek`};", "uzenetek:`Üzenetek`,jatek:`Játék`};"], ["var Wn=document.querySelector(`#app`);", "var NpJatekIdo=3e4;\nvar NpJatekSvg={\npizza:`<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"46\" fill=\"#e7a94f\"/><circle cx=\"50\" cy=\"50\" r=\"38\" fill=\"#d9442e\"/><g fill=\"#fbeaa8\"><circle cx=\"38\" cy=\"36\" r=\"9\"/><circle cx=\"64\" cy=\"40\" r=\"8\"/><circle cx=\"46\" cy=\"64\" r=\"10\"/><circle cx=\"68\" cy=\"63\" r=\"7\"/><circle cx=\"30\" cy=\"56\" r=\"6\"/></g><g fill=\"#3f8a3a\"><ellipse cx=\"52\" cy=\"47\" rx=\"6\" ry=\"3.5\" transform=\"rotate(-30 52 47)\"/><ellipse cx=\"34\" cy=\"70\" rx=\"5\" ry=\"3\" transform=\"rotate(25 34 70)\"/><ellipse cx=\"70\" cy=\"28\" rx=\"5\" ry=\"3\" transform=\"rotate(10 70 28)\"/></g></svg>`,\narany:`<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"46\" fill=\"#f2c230\"/><circle cx=\"50\" cy=\"50\" r=\"38\" fill=\"#ffd95a\"/><g fill=\"#fff6c8\"><circle cx=\"38\" cy=\"36\" r=\"9\"/><circle cx=\"64\" cy=\"40\" r=\"8\"/><circle cx=\"46\" cy=\"64\" r=\"10\"/><circle cx=\"68\" cy=\"63\" r=\"7\"/></g><path d=\"M50 30l5 11 12 1-9 8 3 12-11-6-11 6 3-12-9-8 12-1z\" fill=\"#fff\" stroke=\"#e0a400\" stroke-width=\"2\"/></svg>`,\negett:`<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"54\" r=\"42\" fill=\"#3b2a20\"/><circle cx=\"50\" cy=\"54\" r=\"34\" fill=\"#22170f\"/><g fill=\"#4a3426\"><circle cx=\"38\" cy=\"44\" r=\"7\"/><circle cx=\"62\" cy=\"50\" r=\"6\"/><circle cx=\"48\" cy=\"68\" r=\"8\"/></g><g fill=\"none\" stroke=\"#8a8a8a\" stroke-width=\"4\" stroke-linecap=\"round\"><path d=\"M34 22c-5-6 5-9 0-16\"/><path d=\"M52 20c-5-6 5-9 0-16\"/><path d=\"M70 22c-5-6 5-9 0-16\"/></g></svg>`,\nananasz:`<svg viewBox=\"0 0 100 100\"><g fill=\"#3f8a3a\"><path d=\"M50 30L40 4l10 12L60 4z\"/><path d=\"M50 30L28 12l18 8z\"/><path d=\"M50 30l22-18-18 8z\"/></g><ellipse cx=\"50\" cy=\"62\" rx=\"26\" ry=\"33\" fill=\"#f3b72b\"/><g stroke=\"#c98a12\" stroke-width=\"2.5\" fill=\"none\"><path d=\"M30 44l40 40M28 60l30 30M36 34l38 38M62 32L28 70M72 46L38 86M70 66L54 90\"/></g></svg>`};\nvar NpJatekFajtak={pizza:{p:10},arany:{p:50},fonok:{p:30},egett:{p:-20},ananasz:{p:-15}};\nfunction NpJatekMegjegyzes(r){if(r.ananasz>=3)return`Az ananászt hagyd a hawaii pizzériáknak! 🍍`;if(r.egett>=3)return`Ennyi égett pizzát a kemence se látott még. 🔥`;if(r.bestCombo>=16)return`${r.bestCombo} pizza egymás után, hiba nélkül. Ez már mesterszint!`;if(r.avgMs&&r.avgMs<380)return`Villámkezű pizzaiolo! Átlag ${r.avgMs} ms.`;if(r.fonok>0)return`Pacsiztál a főnökkel. 🙌`;if(r.hits===0)return`Hoppá, ez most nem jött össze. Próbáld újra!`;return`Szép munka! Átlagos reakcióidőd: ${r.avgMs} ms.`}\nfunction NpJatekFut(el,opt,vege){\nlet pal=[...el.querySelectorAll(`.np-jatek-hely`)],pontEl=el.querySelector(`.np-jatek-pont`),comboEl=el.querySelector(`.np-jatek-combo`),idoEl=el.querySelector(`.np-jatek-ido i`),\nst={score:0,hits:0,misses:0,combo:0,bestCombo:0,rts:[],ananasz:0,egett:0,fonok:0,arany:0},aktiv=new Map,t0=performance.now(),kov=t0+400,fonokDb=0,vege2=!1,raf=0,timers=new Set;\nlet szorzo=()=>st.combo>=16?3:st.combo>=8?2:1;\nlet rajz=()=>{pontEl.textContent=st.score;let m=szorzo();comboEl.textContent=m>1?`×${m} sorozat!`:st.combo>=3?`${st.combo} egymás után`:``;comboEl.classList.toggle(`np-jatek-tuz`,m>1)};\nlet lebeg=(i,txt,jo)=>{let s=document.createElement(`span`);s.className=`np-jatek-lebeg ${jo?`jo`:`rossz`}`;s.textContent=txt;pal[i].appendChild(s);let t=setTimeout(()=>{s.remove();timers.delete(t)},700);timers.add(t)};\nlet eltuntet=(i,kapott)=>{let a=aktiv.get(i);if(!a)return;aktiv.delete(i);a.node.classList.add(kapott?`np-jatek-kapott`:`np-jatek-el`);let t=setTimeout(()=>{a.node.remove();timers.delete(t)},kapott?180:150);timers.add(t);if(!kapott&&(a.f===`pizza`||a.f===`arany`)){st.misses++;st.combo=0;rajz()}};\nlet valaszt=most=>{let el2=(most-t0)/NpJatekIdo,r=Math.random();if(opt.boss&&fonokDb<2&&el2>.25&&r<.035)return`fonok`;if(r<.09)return`arany`;if(r<.25)return`egett`;if(r<.38)return`ananasz`;return`pizza`};\nlet tesz=most=>{let el2=Math.min(1,(most-t0)/NpJatekIdo),max=el2<.27?1:el2<.66?2:3;if(aktiv.size>=max)return;let szabad=pal.map((_,i)=>i).filter(i=>!aktiv.has(i));if(!szabad.length)return;let i=szabad[Math.floor(Math.random()*szabad.length)],f=valaszt(most);f===`fonok`&&fonokDb++;\nlet n=document.createElement(`button`);n.type=`button`;n.className=`np-jatek-elem np-jatek-${f}`;n.setAttribute(`aria-label`,{pizza:`pizza`,arany:`aranypizza`,egett:`égett pizza`,ananasz:`ananász`,fonok:`főnök`}[f]);\nif(f===`pizza`&&opt.kepek.length&&Math.random()<.5){let im=document.createElement(`img`);im.src=`/api/pizzas/images/${opt.kepek[Math.floor(Math.random()*opt.kepek.length)]}`;im.alt=``;n.appendChild(im)}\nelse if(f===`fonok`){if(opt.boss.img){let im=document.createElement(`img`);im.src=opt.boss.img;im.alt=``;n.appendChild(im)}else{let s=document.createElement(`span`);s.className=`np-jatek-mono`;s.textContent=(opt.boss.name||`F`).trim().split(/\\s+/).map(x=>x[0]).slice(0,2).join(``).toUpperCase();n.appendChild(s)}let k=document.createElement(`span`);k.className=`np-jatek-sapka`;k.textContent=`👑`;n.appendChild(k)}\nelse n.innerHTML=NpJatekSvg[f];\nlet elet=(1250-600*el2)*(f===`arany`?.8:f===`fonok`?.9:1),a={f,node:n,t:most,elet};\nn.addEventListener(`pointerdown`,ev=>{ev.preventDefault();if(vege2||aktiv.get(i)!==a)return;let rt=performance.now()-a.t,p=NpJatekFajtak[f].p,txt;\nif(p>0){if(f===`pizza`)p+=Math.max(0,Math.round(10*(1-rt/a.elet)));if(f!==`fonok`){st.combo++;st.bestCombo=Math.max(st.bestCombo,st.combo);st.rts.push(rt)}p*=f===`fonok`?1:szorzo();st.hits++;f!==`pizza`&&st[f]++;txt=f===`fonok`?`Pacsi! +${p}`:`+${p}`}else{st.combo=0;st[f]++;txt=`${p}`;try{navigator.vibrate?.(120)}catch{}el.classList.remove(`np-jatek-raz`);void el.offsetWidth;el.classList.add(`np-jatek-raz`)}\nst.score=Math.max(0,st.score+p);lebeg(i,txt,p>0);eltuntet(i,!0);rajz()});\npal[i].appendChild(n);aktiv.set(i,a)};\nlet lep=most=>{if(vege2)return;let el2=(most-t0)/NpJatekIdo;idoEl.style.transform=`scaleX(${Math.max(0,1-el2)})`;if(el2>=1){vege2=!0;aktiv.forEach((_,i)=>eltuntet(i,!1));let rts=st.rts,ok={score:st.score,hits:st.hits,misses:st.misses,avgMs:rts.length?Math.round(rts.reduce((a,b)=>a+b,0)/rts.length):0,bestMs:rts.length?Math.round(Math.min(...rts)):0,bestCombo:st.bestCombo,ananasz:st.ananasz,egett:st.egett,fonok:st.fonok,arany:st.arany};vege(ok);return}\naktiv.forEach((a,i)=>{most-a.t>a.elet&&eltuntet(i,!1)});if(most>=kov){tesz(most);kov=most+(820-420*Math.min(1,el2))*(.75+Math.random()*.5)}raf=requestAnimationFrame(lep)};\nrajz();raf=requestAnimationFrame(lep);\nreturn()=>{vege2=!0;cancelAnimationFrame(raf);timers.forEach(clearTimeout)}}\nfunction NpJatekPalya(e){let r=ye(null),cb=ye(e.onEnd);cb.current=e.onEnd;I(()=>NpJatekFut(r.current,e.opt,x=>cb.current(x)),[]);return W(`div`,{class:`np-jatek-palya`,ref:r,children:[W(`div`,{class:`np-jatek-fej`,children:[W(`span`,{class:`np-jatek-pont`,children:`0`}),W(`span`,{class:`np-jatek-combo`})]}),W(`div`,{class:`np-jatek-ido`,children:W(`i`,{})}),W(`div`,{class:`np-jatek-racs`,children:Array.from({length:9},(_,i)=>W(`div`,{class:`np-jatek-hely`},i))})]})}\nfunction NpJatekVissza(e){let[n,sn]=F(3),cb=ye(e.onDone);cb.current=e.onDone;I(()=>{if(n<=0){cb.current();return}let t=setTimeout(()=>sn(n-1),700);return()=>clearTimeout(t)},[n]);return W(`div`,{class:`np-jatek-palya np-jatek-vissza`,children:W(`span`,{children:n>0?n:`Rajta!`},n)})}\nfunction NpJatekLista(e){let{rows:rows,me:me}=e;if(!rows.length)return W(`p`,{class:`hint`,children:e.ures});return W(`ol`,{class:`np-jatek-lista`,children:rows.map((x,i)=>W(`li`,{class:x.id===me?`np-jatek-en`:``,children:[W(`span`,{class:`np-jatek-hely-szam`,children:i<3?[`🥇`,`🥈`,`🥉`][i]:`${i+1}.`}),W(NpKep,{kind:`dm`,name:x.name,user:x.id,small:!0}),W(`span`,{class:`np-jatek-nev`,children:[x.id===me?`Te`:x.name,W(`small`,{children:`${x.plays} játék${x.fastest?` · leggyorsabb ${x.fastest} ms`:``}`})]}),W(`strong`,{children:x.best})]},x.id))})}\nfunction NpJatek(){let{data:d,setData:sd,error:er}=$(`/jatek`),[fazis,sf]=F(`menu`),[run,sr]=F(null),[eredm,se]=F(null),[tab,st]=F(`heti`),{busy:b,error:e2,run:futtat}=q(),av=NpAvHook();\nif(!d)return er?W(K,{text:er}):W(`p`,{class:`hint`,children:`Betöltés…`});\nlet heti=d.heti,sajat=heti.findIndex(x=>x.id===d.me),en=heti[sajat],ossz=d.ossz.find(x=>x.id===d.me),bajnok=heti[0],\ninditas=()=>void futtat(async()=>{se(null);let r=await H(`/jatek/start`,{method:`POST`});(d.pizzaImages||[]).forEach(id=>{new Image().src=`/api/pizzas/images/${id}`});sr(r.id);sf(`vissza`)}),\nkesz=x=>{sf(`vege`);se({...x,mentes:!0});futtat(async()=>{let r=await H(`/jatek/${run}/finish`,{method:`POST`,body:{score:x.score,hits:x.hits,misses:x.misses,avgMs:x.avgMs,bestMs:x.bestMs}});sd(r);se({...x,...r.result,mentes:!1})}).then(()=>se(y2=>y2&&{...y2,mentes:!1}))},\nboss=d.boss&&d.boss.id!==d.me?{name:d.boss.name,img:av&&av[d.boss.id]?`/api/avatars/${d.boss.id}/${av[d.boss.id]}`:null}:null;\nif(fazis===`vissza`)return W(y,{children:W(NpJatekVissza,{onDone:()=>sf(`fut`)})});\nif(fazis===`fut`)return W(y,{children:W(NpJatekPalya,{opt:{boss:boss,kepek:d.pizzaImages||[]},onEnd:kesz})});\nlet cel=null;if(eredm&&!eredm.mentes){let i=heti.findIndex(x=>x.id===d.me);cel=i===0?W(`p`,{class:`np-jatek-cel`,children:`👑 Te vagy a hét bajnoka!`}):i>0?W(`p`,{class:`np-jatek-cel`,children:[`Még `,W(`strong`,{children:`${heti[i-1].best-heti[i].best+1} pont`}),`, és megelőzöd: `,heti[i-1].name,` (${i}. hely).`]}):null}\nreturn W(y,{children:[\nW(`div`,{children:[W(`h1`,{children:`Pizza-reflex`}),W(`p`,{class:`hint`,children:`Kapd el a pizzákat, mielőtt kihűlnek! 30 másodperc, minden héten új ranglista.`})]}),\nW(K,{text:e2}),\neredm?W(`section`,{class:`np-jatek-eredmeny`,children:[eredm.record&&!eredm.mentes&&W(`p`,{class:`np-jatek-rekord`,children:eredm.oldBest==null?`🎉 Megvan az első eredményed!`:`🎉 Új egyéni rekord!`}),W(`p`,{class:`np-jatek-nagy`,children:[eredm.score,W(`small`,{children:` pont`})]}),W(`p`,{class:`np-jatek-stat`,children:[`${eredm.hits} találat`,eredm.avgMs?` · átlag ${eredm.avgMs} ms`:``,eredm.bestMs?` · leggyorsabb ${eredm.bestMs} ms`:``,eredm.bestCombo>=3?` · leghosszabb sorozat ${eredm.bestCombo}`:``]}),W(`p`,{children:NpJatekMegjegyzes(eredm)}),eredm.mentes?W(`p`,{class:`hint`,children:`Mentés…`}):cel]}):\nW(`section`,{class:`np-jatek-en-kartya`,children:[W(NpKep,{kind:`dm`,name:d.name,user:d.me,big:!0}),W(`div`,{children:[W(`strong`,{children:`Szia, ${d.name.split(` `).at(-1)}!`}),W(`p`,{class:`hint`,children:ossz?`Rekordod: ${ossz.best} pont${en?` · ezen a héten ${sajat+1}. vagy`:` · ezen a héten még nem játszottál`}`:`Még nem játszottál. Lássuk, milyen gyors vagy!`}),bajnok&&bajnok.id!==d.me&&W(`p`,{class:`hint`,children:`A hét bajnoka: ${bajnok.name} 👑 (${bajnok.best} pont)`})]})]}),\nW(`button`,{type:`button`,class:`button primary np-jatek-start`,disabled:b,onClick:inditas,children:eredm?`Még egy kör!`:`Játék indítása`}),\nW(`details`,{class:`np-jatek-szabaly`,open:!ossz&&!eredm,children:[W(`summary`,{children:`Hogyan kell játszani?`}),W(`ul`,{children:[\nW(`li`,{children:[W(`span`,{class:`np-jatek-ikon`,dangerouslySetInnerHTML:{__html:NpJatekSvg.pizza}}),W(`span`,{children:[`Pizza: koppints rá minél gyorsabban, `,W(`strong`,{children:`10–20 pont`}),`. Ha sorban sokat elkapsz, dupla, aztán tripla pont jár.`]})]}),\nW(`li`,{children:[W(`span`,{class:`np-jatek-ikon`,dangerouslySetInnerHTML:{__html:NpJatekSvg.arany}}),W(`span`,{children:[`Aranypizza: ritka és gyors, `,W(`strong`,{children:`50 pont`}),`.`]})]}),\nboss&&W(`li`,{children:[W(`span`,{class:`np-jatek-ikon np-jatek-ikon-fonok`,children:`👑`}),W(`span`,{children:[`Ha felbukkan ${boss.name.trim().split(/\\s+/).at(-1)}, adj neki egy pacsit: `,W(`strong`,{children:`30 pont`}),`.`]})]}),\nW(`li`,{children:[W(`span`,{class:`np-jatek-ikon`,dangerouslySetInnerHTML:{__html:NpJatekSvg.egett}}),W(`span`,{children:[`Égett pizza: ne nyúlj hozzá, `,W(`strong`,{children:`−20 pont`}),`.`]})]}),\nW(`li`,{children:[W(`span`,{class:`np-jatek-ikon`,dangerouslySetInnerHTML:{__html:NpJatekSvg.ananasz}}),W(`span`,{children:[`Ananász: nálunk nem kell, `,W(`strong`,{children:`−15 pont`}),`.`]})]})]})]}),\nW(`section`,{class:`np-jatek-rangsor`,children:[W(`h2`,{children:`Ranglista`}),W(`div`,{class:`np-jatek-fulek`,role:`tablist`,children:[[`heti`,`Ezen a héten`],[`ossz`,`Minden idők`]].map(([k,l])=>W(`button`,{type:`button`,role:`tab`,\"aria-selected\":tab===k,class:tab===k?`aktiv`:``,onClick:()=>st(k),children:l},k))}),\nW(NpJatekLista,{rows:tab===`heti`?heti:d.ossz,me:d.me,ures:tab===`heti`?`Ezen a héten még senki nem játszott. Legyél te az első!`:`Még senki nem játszott.`}),\ntab===`heti`&&W(`p`,{class:`hint`,children:`A heti ranglista hétfőn indul újra. Ha valaki elveszi tőled az első helyet, szól a telefonod.`})]})]})}\nvar NpBjSzin=[`♠`,`♥`,`♦`,`♣`],NpBjErtek=[`A`,`2`,`3`,`4`,`5`,`6`,`7`,`8`,`9`,`10`,`J`,`Q`,`K`];\nfunction NpBjPakli(){let p=[];for(let i=0;i<4;i++)for(let s of NpBjSzin)for(let v of NpBjErtek)p.push({s,v});for(let i=p.length-1;i>0;i--){let j=Math.floor(Math.random()*(i+1));[p[i],p[j]]=[p[j],p[i]]}return p}\nfunction NpBjOsszeg(k){let t=0,a=0;for(let c of k){if(c.v===`A`){a++;t+=11}else t+=[`J`,`Q`,`K`].includes(c.v)?10:Number(c.v)}while(t>21&&a>0){t-=10;a--}return t}\nvar NpBjBj=k=>k.length===2&&NpBjOsszeg(k)===21;\nfunction NpBjLap(e){let{c:c,rejtett:r}=e;if(r)return W(`span`,{class:`np-bj-lap np-bj-hatlap`,\"aria-label\":`lefordított lap`});let piros=c.s===`♥`||c.s===`♦`;return W(`span`,{class:`np-bj-lap${piros?` piros`:``}`,\"aria-label\":`${c.v}${c.s}`,children:[W(`span`,{class:`np-bj-sarok`,children:[c.v,W(`br`,{}),c.s]}),W(`span`,{class:`np-bj-kozep`,children:c.s})]})}\nfunction NpBjMerleg(){try{return JSON.parse(localStorage.getItem(`npBjMerleg`))||{w:0,l:0,p:0,sor:0,best:0}}catch{return{w:0,l:0,p:0,sor:0,best:0}}}\nfunction NpBlackjack(){let{data:d}=$(`/jatek`),pk=ye(null),huz=()=>{if(!pk.current||pk.current.length<15)pk.current=NpBjPakli();return pk.current.shift()},[en,se]=F([]),[oszto,so]=F([]),[all,sa]=F(`uj`),[uz,su]=F(``),[m,sm]=F(NpBjMerleg),\nvege=(eredm,szoveg)=>{sa(`vege`);su(szoveg);sm(x=>{let y2={...x};eredm===`w`?(y2.w++,y2.sor++,y2.best=Math.max(y2.best,y2.sor)):eredm===`l`?(y2.l++,y2.sor=0):y2.p++;try{localStorage.setItem(`npBjMerleg`,JSON.stringify(y2))}catch{}return y2})},\nujKor=()=>{let e=[huz(),huz()],o=[huz(),huz()];se(e);so(o);su(``);\nif(NpBjBj(e)||NpBjBj(o)){if(NpBjBj(e)&&NpBjBj(o))vege(`p`,`Mindkettőtöknek blackjack. Döntetlen.`);else if(NpBjBj(e))vege(`w`,`Blackjack! 🎉 Nyertél!`);else vege(`l`,`${osztoNev} blackjacket húzott. Vesztettél.`)}else sa(`jatszik`)},\nlapot=()=>{let e=[...en,huz()];se(e);let t=NpBjOsszeg(e);if(t>21)vege(`l`,`${t}, besokalltál. 😬 Vesztettél.`);else if(t===21)megall(e)},\nmegall=(e=en)=>{let o=[...oszto];while(NpBjOsszeg(o)<17)o.push(huz());so(o);let a=NpBjOsszeg(e),b=NpBjOsszeg(o);\nif(b>21)vege(`w`,`${osztoNev} besokallt (${b}). Nyertél! 🎉`);else if(a>b)vege(`w`,`${a} a ${b} ellen. Nyertél! 🎉`);else if(a<b)vege(`l`,`${a} a ${b} ellen. Most ${osztoNev===`Az osztó`?`az osztó`:osztoNev} nyert.`);else vege(`p`,`${a}–${b}, döntetlen.`)},\nbossId=d&&d.boss&&d.boss.id,osztoNev=d&&d.boss&&d.boss.id!==d.me?d.boss.name.trim().split(/\\s+/).at(-1):`Az osztó`,rejt=all===`jatszik`;\nreturn W(y,{children:[W(`div`,{children:[W(`h1`,{children:`Blackjack`}),W(`p`,{class:`hint`,children:`Gyűjts minél közelebb 21-hez, de ne lépd túl! Csak játékból, pénz nélkül.`})]}),\nW(`section`,{class:`np-bj-asztal`,children:[\nW(`div`,{class:`np-bj-sor`,children:[W(`div`,{class:`np-bj-ki`,children:[bossId?W(NpKep,{kind:`dm`,name:d.boss.name,user:bossId,small:!0}):null,W(`span`,{children:[osztoNev===`Az osztó`?`Az osztó`:`${osztoNev} osztja`,oszto.length>0&&W(`strong`,{children:rejt?` ?`:` ${NpBjOsszeg(oszto)}`})]})]}),W(`div`,{class:`np-bj-lapok`,children:oszto.map((c,i)=>W(NpBjLap,{c,rejtett:rejt&&i===1},i))})]}),\nW(`div`,{class:`np-bj-sor`,children:[W(`div`,{class:`np-bj-ki`,children:[d&&W(NpKep,{kind:`dm`,name:d.name,user:d.me,small:!0}),W(`span`,{children:[`Te`,en.length>0&&W(`strong`,{children:` ${NpBjOsszeg(en)}`})]})]}),W(`div`,{class:`np-bj-lapok`,children:en.map((c,i)=>W(NpBjLap,{c},i))})]}),\nuz&&W(`p`,{class:`np-bj-uzenet`,children:uz}),\nall===`uj`&&W(`p`,{class:`np-bj-uzenet`,children:`Nyomd meg az „Osztás” gombot!`})]}),\nall===`jatszik`?W(`div`,{class:`np-bj-gombok`,children:[W(`button`,{type:`button`,class:`button primary`,onClick:lapot,children:`Lapot kérek`}),W(`button`,{type:`button`,class:`button outline`,onClick:()=>megall(),children:`Megállok`})]}):\nW(`button`,{type:`button`,class:`button primary np-jatek-start`,onClick:ujKor,children:all===`uj`?`Osztás`:`Új kör`}),\nW(`p`,{class:`hint np-bj-merleg`,children:`Mérleged ezen a telefonon: ${m.w} győzelem, ${m.l} vereség, ${m.p} döntetlen${m.best>1?` · leghosszabb nyerő sorozat: ${m.best}`:``}`}),\nW(`details`,{class:`np-jatek-szabaly`,children:[W(`summary`,{children:`Szabályok`}),W(`ul`,{class:`np-bj-szabaly`,children:[W(`li`,{children:`A számos lap annyit ér, amennyi rá van írva, a J, Q, K 10-et, az ász 11-et vagy 1-et.`}),W(`li`,{children:`„Lapot kérek”: kapsz még egy lapot. Ha 21 fölé mész, vesztettél.`}),W(`li`,{children:`„Megállok”: az osztó addig húz, amíg legalább 17-e nincs. Akinek közelebb van 21-hez, az nyer.`}),W(`li`,{children:`Ász és tízes értékű lap az első két lapból: blackjack, azonnal nyersz.`})]})]})]})}\nfunction NpJatekok(){let[t,st]=F(()=>{try{return localStorage.getItem(`npJatekFul`)||`reflex`}catch{return`reflex`}}),v=k=>{st(k);try{localStorage.setItem(`npJatekFul`,k)}catch{}};\nreturn W(`div`,{class:`np-jatekok`,children:[W(`div`,{class:`np-jatek-fulek np-jatekok-fulek`,role:`tablist`,children:[[`reflex`,`🍕 Pizza-reflex`],[`bj`,`🃏 Blackjack`]].map(([k,l])=>W(`button`,{type:`button`,role:`tab`,\"aria-selected\":t===k,class:t===k?`aktiv`:``,onClick:()=>v(k),children:l},k))}),t===`bj`?W(NpBlackjack,{}):W(NpJatek,{})]})}\nvar Wn=document.querySelector(`#app`);"]];
 var CSS_JATEK = "[href=\"#/jatek\"]{--ikon:url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 21L3.5 6.5a14 14 0 0 1 17 0z'/><path d='M5.6 9.8a11 11 0 0 1 12.8 0'/><circle cx='12' cy='12.5' r='1.2'/><circle cx='9.3' cy='11.8' r='.6'/><circle cx='14' cy='15.6' r='.6'/></svg>\")} .np-jatek-en-kartya{display:flex;gap:.875rem;align-items:center}.np-jatek-en-kartya p{margin:.125rem 0 0}.np-jatek-en-kartya strong{font-size:1.125rem} .np-jatek-start{min-height:3.5rem;font-size:1.125rem} .np-jatek-szabaly summary{cursor:pointer;font-weight:600;padding:.25rem 0}.np-jatek-szabaly ul{list-style:none;margin:.5rem 0 0;padding:0;display:grid;gap:.5rem}.np-jatek-szabaly li{display:flex;align-items:center;gap:.625rem;line-height:1.35} .np-jatek-ikon{flex:none;width:2.25rem;height:2.25rem;display:inline-flex;align-items:center;justify-content:center;font-size:1.5rem}.np-jatek-ikon svg{width:100%;height:100%} .np-jatek-palya{display:grid;gap:.625rem;user-select:none;-webkit-user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent} .np-jatek-fej{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;min-height:2.5rem} .np-jatek-pont{font:700 2.25rem/1 Sansita,Asap Variable,sans-serif;color:#2c4a22} .np-jatek-combo{font-weight:700;color:var(--szurke);font-size:1rem}.np-jatek-combo.np-jatek-tuz{color:#c2410c;animation:np-jatek-pulzus .5s ease-in-out infinite alternate} .np-jatek-ido{height:.5rem;border-radius:999px;background:#e6e1d4;overflow:hidden}.np-jatek-ido i{display:block;height:100%;background:linear-gradient(90deg,#d9442e,#e7a94f,#3f8a3a);transform-origin:left} .np-jatek-racs{display:grid;grid-template-columns:repeat(3,1fr);gap:.625rem;padding:.75rem;border-radius:20px;background:radial-gradient(circle at 50% 120%,#7a3b16,#3b1d0c 70%);box-shadow:inset 0 0 0 4px #5a2c12} .np-jatek-hely{position:relative;aspect-ratio:1;border-radius:50%;background:radial-gradient(circle,#5c2d12 55%,#4a230d);box-shadow:inset 0 4px 10px #0008} .np-jatek-elem{position:absolute;inset:4%;border:0;padding:0;margin:0;background:none;border-radius:50%;cursor:pointer;animation:np-jatek-be .14s ease-out;touch-action:manipulation} .np-jatek-elem svg,.np-jatek-elem img{width:100%;height:100%;display:block;border-radius:50%;object-fit:cover;pointer-events:none} .np-jatek-pizza img{box-shadow:0 0 0 4px #e7a94f} .np-jatek-arany{filter:drop-shadow(0 0 10px #ffd95a)} .np-jatek-fonok img,.np-jatek-mono{box-shadow:0 0 0 4px #ffd95a,0 0 16px #ffd95a} .np-jatek-mono{width:100%;height:100%;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#3f8a3a;color:#fff;font:700 1.75rem Sansita,sans-serif} .np-jatek-sapka{position:absolute;top:-22%;left:50%;transform:translateX(-50%) rotate(-8deg);font-size:1.75rem;pointer-events:none} .np-jatek-kapott{animation:np-jatek-ki .18s ease-in forwards}.np-jatek-el{animation:np-jatek-hul .15s ease-in forwards} .np-jatek-lebeg{position:absolute;left:50%;top:30%;transform:translateX(-50%);font:700 1.375rem Sansita,sans-serif;pointer-events:none;animation:np-jatek-fel .7s ease-out forwards;z-index:2;text-shadow:0 2px 4px #0009;white-space:nowrap}.np-jatek-lebeg.jo{color:#fff}.np-jatek-lebeg.rossz{color:#ff8a7a} .np-jatek-raz .np-jatek-racs{animation:np-jatek-razas .25s} .np-jatek-vissza{min-height:60vh;place-items:center}.np-jatek-vissza span{font:700 5rem Sansita,sans-serif;color:#d9442e;animation:np-jatek-be .35s ease-out} .np-jatek-eredmeny{text-align:center;display:grid;gap:.375rem;border:2px solid var(--zold);border-radius:16px;padding:1rem}.np-jatek-eredmeny p{margin:0} .np-jatek-nagy{font:700 3.5rem/1 Sansita,Asap Variable,sans-serif;color:#2c4a22}.np-jatek-nagy small{font-size:1.25rem} .np-jatek-rekord{font-weight:700;color:#c2410c;font-size:1.125rem}.np-jatek-stat{color:var(--szurke);font-size:.9375rem}.np-jatek-cel{font-size:1.0625rem;margin-top:.25rem!important} .np-jatek-fulek{display:flex;gap:.375rem;background:#efeadf;border-radius:999px;padding:.25rem}.np-jatek-fulek button{flex:1;border:0;background:none;border-radius:999px;padding:.5rem;font:inherit;font-weight:600;color:var(--szurke);cursor:pointer}.np-jatek-fulek .aktiv{background:#fff;color:inherit;box-shadow:0 1px 3px #0002} .np-jatek-rangsor{display:grid;gap:.75rem}.np-jatek-rangsor h2{margin:0}.np-jatek-rangsor>p{margin:0} .np-jatek-lista{list-style:none;margin:0;padding:0;display:grid;gap:.375rem}.np-jatek-lista li{display:flex;align-items:center;gap:.625rem;padding:.5rem .75rem;border:1px solid var(--vonal);border-radius:12px}.np-jatek-lista li.np-jatek-en{border-color:var(--zold);background:#eef6ea} .np-jatek-hely-szam{width:1.75rem;text-align:center;font-weight:700;font-size:1.125rem}.np-jatek-nev{flex:1;display:grid;min-width:0}.np-jatek-nev small{color:var(--szurke);font-size:.8125rem}.np-jatek-lista strong{font:700 1.25rem Sansita,sans-serif} @keyframes np-jatek-be{from{transform:scale(.3);opacity:0}to{transform:scale(1);opacity:1}} @keyframes np-jatek-ki{to{transform:scale(1.25);opacity:0}} @keyframes np-jatek-hul{to{transform:scale(.4);opacity:0}} @keyframes np-jatek-fel{from{opacity:1;transform:translate(-50%,0)}to{opacity:0;transform:translate(-50%,-2.5rem)}} @keyframes np-jatek-pulzus{to{transform:scale(1.08)}} @keyframes np-jatek-razas{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}} @media (prefers-reduced-motion:reduce){.np-jatek-elem,.np-jatek-lebeg,.np-jatek-combo{animation:none!important}} .np-jatekok{display:grid;gap:1.25rem}.np-jatekok:has(.np-jatek-palya) .np-jatekok-fulek{display:none} .np-bj-asztal{background:radial-gradient(circle at 50% 30%,#2f7a3a,#1d5226);border-radius:20px;padding:1rem;display:grid;gap:1rem;color:#fff;box-shadow:inset 0 0 0 4px #5a2c12} .np-bj-sor{display:grid;gap:.5rem}.np-bj-ki{display:flex;align-items:center;gap:.5rem;font-weight:600}.np-bj-ki strong{font:700 1.25rem Sansita,sans-serif;margin-left:.25rem} .np-bj-lapok{display:flex;flex-wrap:wrap;gap:.375rem;min-height:5.75rem} .np-bj-lap{position:relative;width:4rem;height:5.75rem;border-radius:8px;background:#fff;color:#1d1d1d;box-shadow:0 2px 6px #0005;animation:np-jatek-be .2s ease-out;flex:none}.np-bj-lap.piros{color:#c62828} .np-bj-sarok{position:absolute;top:.25rem;left:.375rem;font-weight:700;font-size:.9375rem;line-height:1.05;text-align:center}.np-bj-kozep{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:2rem} .np-bj-hatlap{background:repeating-linear-gradient(45deg,#d9442e 0 6px,#b8321f 6px 12px);border:3px solid #fff} .np-bj-uzenet{margin:0;text-align:center;font:700 1.25rem Sansita,sans-serif} .np-bj-gombok{display:grid;grid-template-columns:1fr 1fr;gap:.625rem}.np-bj-gombok .button{min-height:3.5rem;font-size:1.0625rem;max-width:none} .np-bj-merleg{margin:0}.np-bj-szabaly{list-style:disc!important;padding-left:1.25rem!important}.np-bj-szabaly li{display:list-item!important}";
+/** Csak pultos munkakör: szűkített menü (Beosztás, Mikor dolgoznál?, Csere, Profilom), bérezés nélkül. */
+var FRONT_PATCHES_PULTOS = [
+	[
+		"var Wn=document.querySelector(`#app`);",
+		"var NpCsakPultos=e=>!!e&&e.role===`employee`&&e.isPultos&&!e.isPizzaiolo;\nvar NpPultosMenu=[{id:`beosztas`,label:`Beosztás`},{id:`mikor`,label:`Mikor dolgoznál?`},{id:`csere`,label:`Csere`},{id:`profil`,label:`Profilom`}];\nvar NpPultosLepesek=[\n{t:`Üdv a Napolizza appban!`,x:`Megmutatom pár lépésben, mi hol van. Bármikor kihagyhatod.`},\n{p:`beosztas`,t:`Beosztás`,x:`Itt látod a jóváhagyott beosztást, a saját napjaid ki vannak emelve. Ha beteg vagy, a saját napodnál nyisd le az „Egyéb” részt. Ha egy kolléga beteg, itt jelenik meg, hogy be tudsz-e ugrani helyette.`},\n{p:`mikor`,t:`Mikor dolgoznál?`,x:`A határidőig jelöld be, mely napokon érsz rá: koppints egyszer, ha dolgoznál, kétszer, ha nem tudsz. Ebből készül a beosztás.`},\n{p:`csere`,t:`Csere`,x:`Ha nem érsz rá egy beosztott napodon, itt átadhatod egy kollégának. Ha ő elfogadja és a tulajdonos jóváhagyja, a beosztás magától átíródik.`},\n{p:`profil`,t:`Profilom: kapcsold be az értesítéseket!`,x:`Itt kapcsolhatod be, hogy a telefonod szóljon az új beosztásról, a cserékről és a határidőkről. Itt változtathatod meg a jelszavadat is. Jó munkát!`}];\nfunction NpBeugras(){let{data:t,setData:sd}=$(`/home`),{busy:b,error:er,run:run}=q(),[ok,sok]=F(``);if(!t)return null;return W(y,{children:[W(K,{text:er}),W(K,{text:ok,kind:`ok`}),t.claimable.map(s=>W(`section`,{class:`notice kezdo-kell`,children:[W(`p`,{children:[W(`strong`,{children:`Helyettes kell! `}),`${s.name} beteg: `,W(`strong`,{children:NpKezdoNap(s.day,t.today)}),`, `,...NpKezdoMunka(s.job,s.time)]}),s.note&&W(`p`,{class:`hint`,children:`„${s.note}”`}),W(`div`,{class:`swap-buttons`,children:W(Y,{label:`Beugrom helyette`,primary:!0,disabled:b,ask:!0,title:`Beugrasz ${s.name} helyett?`,text:`${NpKezdoNap(s.day,t.today)}${s.time?`, ${NpKezdoIdo(s.time)}`:``} (${s.job}). A beosztás átíródik a nevedre.`,onConfirm:()=>void run(async()=>{sd(await H(`/sick/${s.id}/claim`,{method:`POST`,body:{}}));sok(`Köszönjük! Beírtunk a beosztásba.`)})})})]},s.id))]})}\nvar Wn=document.querySelector(`#app`);"
+	],
+	[
+		"h=(m.unshift({id:`kezdolap`,label:`Kezdőlap`},{id:`uzenetek`,label:`Üzenetek`}),m.push({id:`jatek`,label:`Játék`},{id:`sugo`,label:`Súgó`}),",
+		"np=NpCsakPultos(e),h=(np?m=NpPultosMenu:(m.unshift({id:`kezdolap`,label:`Kezdőlap`},{id:`uzenetek`,label:`Üzenetek`}),m.push({id:`jatek`,label:`Játék`},{id:`sugo`,label:`Súgó`})),"
+	],
+	[
+		"I(()=>{o&&B(R())===3?",
+		"I(()=>{o&&!NpCsakPultos(e)&&B(R())===3?"
+	],
+	[
+		"W(NpUzenetJelzo,{page:h,sub:a}),W(NpTeendoJelzo,{page:h}),W(NpBetegJelzo,{page:h}),",
+		"!np&&W(NpUzenetJelzo,{page:h,sub:a}),!np&&W(NpTeendoJelzo,{page:h}),W(NpBetegJelzo,{page:h,cel:np?`beosztas`:`kezdolap`}),"
+	],
+	[
+		"return t&&t.count>0&&e.page!==`kezdolap`?",
+		"return t&&t.count>0&&e.page!==e.cel?"
+	],
+	[
+		"X(t.first.day)}). `,W(`a`,{href:`#/kezdolap`",
+		"X(t.first.day)}). `,W(`a`,{href:`#/${e.cel}`"
+	],
+	[
+		"h===`beosztas`&&W(gn,{admin:p,",
+		"np&&h===`beosztas`&&W(NpBeugras,{}),h===`beosztas`&&W(gn,{admin:p,"
+	],
+	[
+		"W(NpBemutato,{admin:p,page:h})",
+		"W(NpBemutato,{admin:p,page:h,pultos:np})"
+	],
+	[
+		"lep=NpBemutatoLepesek(!1)",
+		"lep=e.pultos?NpPultosLepesek:NpBemutatoLepesek(!1)"
+	],
+	[
+		"location.hash=`#/kezdolap`}\nfunction tovabb",
+		"location.hash=e.pultos?`#/beosztas`:`#/kezdolap`}\nfunction tovabb"
+	],
+	[
+		"t.role===`employee`&&t.payType===`hourly`&&W(`div`",
+		"t.role===`employee`&&!NpCsakPultos(t)&&t.payType===`hourly`&&W(`div`"
+	],
+	[
+		"W(NpProfilkep,{}),W(NpErtesites,{}),",
+		"!NpCsakPultos(t)&&W(NpProfilkep,{}),W(NpErtesites,{pultos:NpCsakPultos(t)}),"
+	],
+	[
+		"function NpErtesites(){",
+		"function NpErtesites(e){"
+	],
+	[
+		"ha közeleg a határidő, ameddig be kell jelölnöd, mikor dolgoznál, és ha új üzeneted jön.`",
+		"${e.pultos?`és ha közeleg a határidő, ameddig be kell jelölnöd, mikor dolgoznál.`:`ha közeleg a határidő, ameddig be kell jelölnöd, mikor dolgoznál, és ha új üzeneted jön.`}`"
+	],
+	[
+		"[v,y]=F(String(t?.hourlyRate??``))",
+		"[v,y]=F(String((NpCsakPultos(t)?null:t?.hourlyRate)??``))"
+	],
+	[
+		"c&&W(NpSzintValaszto,{value:NpSz,onValue:NpSzS}),W(`fieldset`,{children:[W(`legend`,{children:`Bérezés`})",
+		"c&&W(NpSzintValaszto,{value:NpSz,onValue:NpSzS}),u&&!c?W(`p`,{class:`notice`,children:`Csak pultosként a Beosztást, a Mikor dolgoznál? és a Csere oldalt látja, meg a saját profilját. Keresetet nem kell megadni.`}):W(`fieldset`,{children:[W(`legend`,{children:`Bérezés`})"
+	],
+	[
+		"f===`daily`?W(`div`,{class:`pair`",
+		"u&&!c?null:f===`daily`?W(`div`,{class:`pair`"
+	],
+	[
+		"W(`span`,{class:`person-pay`,children:Nn(e)})",
+		"!(e.isPultos&&!e.isPizzaiolo)&&W(`span`,{class:`person-pay`,children:Nn(e)})"
+	],
+	[
+		"!m.sick&&t.clock?.placeSet&&",
+		"!m.sick&&(!m.noClock||m.clock)&&t.clock?.placeSet&&"
+	],
+	[
+		"}];\nreturn T.filter(x=>x.w)}",
+		"},\n{c:`Csapat`,w:a,t:`Mit lát az, aki csak pultos?`,l:[`Akinél a munkakörnél csak a Pultos van bejelölve, az a Beosztást, a Mikor dolgoznál? és a Csere oldalt látja, meg a saját profilját.`,`Keresetet nem kell megadni neki, és a Kereset oldalon sem szerepel. Műszakot sem kell indítania.`,`Ha bejelölöd nála a Pizzaiolo munkakört is, és megadod a bérét, a teljes appot látja.`],o:`csapat`}];\nreturn T.filter(x=>x.w)}"
+	]
+];
 app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
