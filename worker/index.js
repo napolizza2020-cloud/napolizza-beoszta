@@ -2183,6 +2183,28 @@ async function readStaffing(db) {
 		short: read("short")
 	};
 }
+/** Napi létszám a hét napjaira (0 = hétfő). Külön táblában; amíg nincs mentve, a hosszú/rövid nap régi létszáma érvényes. */
+var STAFFING_DAYS_SCHEMA = `CREATE TABLE IF NOT EXISTS staffing_days (
+	weekday INTEGER PRIMARY KEY CHECK (weekday BETWEEN 0 AND 6),
+	need_pizzaiolo INTEGER NOT NULL CHECK (need_pizzaiolo BETWEEN 0 AND 20),
+	need_pultos INTEGER NOT NULL CHECK (need_pultos BETWEEN 0 AND 20)
+)`;
+async function readStaffingDays(db) {
+	let rows = [];
+	try {
+		rows = (await db.prepare("SELECT * FROM staffing_days").all()).results;
+	} catch (error) {
+		if (!(error instanceof Error && error.message.includes("no such table"))) throw error;
+	}
+	const staffing = await readStaffing(db);
+	return Array.from({ length: 7 }, (_, index) => {
+		const row = rows.find((candidate) => candidate.weekday === index);
+		return row ? {
+			needPizzaiolo: row.need_pizzaiolo,
+			needPultos: row.need_pultos
+		} : staffing[index >= 4 ? "long" : "short"];
+	});
+}
 function groupByDay(rows) {
 	const byDay = /* @__PURE__ */ new Map();
 	for (const row of rows) {
@@ -2197,7 +2219,7 @@ function groupByDay(rows) {
 }
 var signature = (rows) => rows.map((row) => `${row.day} ${row.user_id} ${row.job}`).toSorted().join("\n");
 async function readDraft(db, month, me) {
-	const [staffing, opening, openingHours] = await Promise.all([readStaffing(db), readOpening(db), readOpeningHours(db)]);
+	const [staffing, staffingDays, opening, openingHours] = await Promise.all([readStaffing(db), readStaffingDays(db), readOpening(db), readOpeningHours(db)]);
 	const now = today();
 	const inMonth = async (sql) => (await db.prepare(sql).bind(month).all()).results;
 	const [overrides, draft, approved, approvedDays, marks] = await Promise.all([
@@ -2214,7 +2236,7 @@ async function readDraft(db, month, me) {
 	const days = daysIn(month).map((day) => {
 		const override = overrideOf.get(day);
 		const kind = override?.kind ?? defaultKind(day);
-		const base = isOpen(opening, day) ? staffing[kind] : NOBODY;
+		const base = isOpen(opening, day) ? staffingDays[weekday(day)] : NOBODY;
 		return {
 			day,
 			kind,
@@ -2252,6 +2274,7 @@ async function readDraft(db, month, me) {
 			days: marksOf.get(user.id) ?? {}
 		})).toSorted((a, b) => collator.compare(a.name, b.name)),
 		staffing,
+		staffingDays,
 		me: {
 			isPizzaiolo: own?.is_pizzaiolo === 1,
 			isPultos: own?.is_pultos === 1
@@ -2284,11 +2307,15 @@ async function parseAssignments(db, value, current) {
 /** Az útvonalak csak az admin-ellenőrzés mögé köthetők be (lásd index.ts). */
 var draftSchedule = new Hono().put("/staffing", async (c) => {
 	const body = await readBody(c);
-	const statements = ["long", "short"].map((kind) => {
-		const value = body[kind];
+	const { days } = body;
+	if (!Array.isArray(days) || days.length !== 7) return fail("Hibás kérés. Frissítsd az oldalt, és próbáld újra.");
+	const needs = days.map((value) => {
 		if (typeof value !== "object" || value === null) return fail("Hibás kérés.");
-		return c.env.DB.prepare("UPDATE staffing SET need_pizzaiolo = ?, need_pultos = ? WHERE kind = ?").bind(parseNeed("needPizzaiolo" in value ? value.needPizzaiolo : null), parseNeed("needPultos" in value ? value.needPultos : null), kind);
+		return [parseNeed(value.needPizzaiolo), parseNeed(value.needPultos)];
 	});
+	await c.env.DB.prepare(STAFFING_DAYS_SCHEMA).run();
+	const statements = needs.map(([pizzaiolo, pultos], index) => c.env.DB.prepare(`INSERT INTO staffing_days (weekday, need_pizzaiolo, need_pultos) VALUES (?, ?, ?)
+			 ON CONFLICT (weekday) DO UPDATE SET need_pizzaiolo = excluded.need_pizzaiolo, need_pultos = excluded.need_pultos`).bind(index, pizzaiolo, pultos));
 	await c.env.DB.batch(statements);
 	return c.json({ ok: true });
 }).put("/me", async (c) => {
@@ -2308,7 +2335,7 @@ var draftSchedule = new Hono().put("/staffing", async (c) => {
 	const { results } = await c.env.DB.prepare("SELECT * FROM assignments WHERE day = ?").bind(day).all();
 	const assignments = await parseAssignments(c.env.DB, body["assignments"], groupByDay(results).get(day) ?? []);
 	const dayOpen = isOpen(await readOpening(c.env.DB), day);
-	const base = dayOpen ? (await readStaffing(c.env.DB))[kind] : NOBODY;
+	const base = dayOpen ? (await readStaffingDays(c.env.DB))[weekday(day)] : NOBODY;
 	const baseDelutanos = dayOpen ? defaultDelutanos(day) : 0;
 	await c.env.DB.batch([
 		c.env.DB.prepare(`INSERT INTO schedule_days (day, kind, need_pizzaiolo, need_pultos, need_delutanos) VALUES (?, ?, ?, ?, ?)
@@ -3747,7 +3774,7 @@ var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{c
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO + CSS_SUGO + CSS_JATEK;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO + CSS_SUGO + CSS_JATEK + CSS_LETSZAM;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -3843,11 +3870,26 @@ var FRONT_PATCHES_PULTOS = [
 		"},\n{c:`Csapat`,w:a,t:`Mit lát az, aki csak pultos?`,l:[`Akinél a munkakörnél csak a Pultos van bejelölve, az a Beosztást, a Mikor dolgoznál? és a Csere oldalt látja, meg a saját profilját.`,`Keresetet nem kell megadni neki, és a Kereset oldalon sem szerepel. Műszakot sem kell indítania.`,`Ha bejelölöd nála a Pizzaiolo munkakört is, és megadod a bérét, a teljes appot látja.`],o:`csapat`}];\nreturn T.filter(x=>x.w)}"
 	]
 ];
+var FRONT_PATCHES_LETSZAM = [
+	[
+		"var Wn=document.querySelector(`#app`);",
+		"function NpLetszamSum(d){let t=[];return d.forEach((e,i)=>{let l=t.at(-1);l&&l.a===e.needPizzaiolo&&l.b===e.needPultos?l.v=i:t.push({a:e.needPizzaiolo,b:e.needPultos,e:i,v:i})}),t.map(e=>`${e.e===0&&e.v===6?`minden nap`:e.e===e.v?et[e.e]:`${et[e.e]}–${et[e.v]}`} ${e.a} pizzaiolo, ${e.b} pultos`).join(`; `)}\nfunction NpLetszam(e){let[t,n]=F(e.days),{busy:r,error:i,run:a}=q(),nyit=e.opening.at(-1)?.days,v=(d,j,k)=>W(`select`,{\"aria-label\":`${$e[d]}: ${j}`,value:String(on(t[d],j)),onChange:x=>n(t.with(d,{...t[d],...sn(j,Number(x.currentTarget.value))})),children:Array.from({length:21},(_,y)=>W(`option`,{value:String(y),selected:y===on(t[d],j),children:y},y))},k);\nreturn W(`details`,{children:[W(`summary`,{children:[`Napi létszám: `,NpLetszamSum(e.days)]}),W(`form`,{onSubmit:x=>{x.preventDefault(),a(async()=>{await H(`/admin/schedule/staffing`,{method:`PUT`,body:{days:t}}),e.onSaved()})},children:[W(`div`,{class:`np-letszam`,children:[W(`div`,{class:`np-letszam-fej`,\"aria-hidden\":`true`,children:[W(`span`,{children:`Hány ember kell?`}),W(`span`,{children:`Pizzaiolo`}),W(`span`,{children:`Pultos`})]}),$e.map((x,d)=>W(`div`,{children:[W(`span`,{children:[x,nyit&&!nyit[d]&&W(`small`,{children:` zárva`})]}),v(d,`pizzaiolo`,`a`),v(d,`pultos`,`b`)]},x))]}),W(`p`,{class:`hint`,children:`Minden hétre ez érvényes, kivéve azokat a napokat, ahol a naptárban külön átírtad. A pénteki délutános pizzaiolo ezen felül van.`}),W(K,{text:i}),W(`button`,{type:`submit`,class:`button primary`,disabled:r,children:`Napi létszám mentése`})]})]})}\nvar Wn=document.querySelector(`#app`);"
+	],
+	[
+		"W(un,{staffing:n.staffing,onSaved:()=>void o()},JSON.stringify(n.staffing))",
+		"W(NpLetszam,{days:n.staffingDays,opening:n.opening,onSaved:()=>void o()},JSON.stringify(n.staffingDays))"
+	],
+	[
+		"}];\nreturn T.filter(x=>x.w)}",
+		"},\n{c:`Beosztás`,w:a,t:`Hány pultos és pizzaiolo kell egy nap?`,l:[`A Beosztás oldalon nyisd le a „Napi létszám” részt.`,`Hétfőtől vasárnapig minden naphoz válaszd ki, hány pizzaiolo és hány pultos kell, aztán mentsd el.`,`A javaslat ennyi embert oszt be, és a program ehhez képest jelzi, ha hiányzik valaki.`,`Ha csak egyetlen napon kell több vagy kevesebb ember, koppints a naptárban arra a napra, és ott írd át.`],o:`beosztas`}];\nreturn T.filter(x=>x.w)}"
+	]
+];
+var CSS_LETSZAM = ".np-letszam{display:grid;gap:.5rem;max-width:26rem}.np-letszam>div{display:grid;grid-template-columns:1fr 5.5rem 5.5rem;gap:.5rem;align-items:center}.np-letszam>div>span{font-weight:600}.np-letszam>.np-letszam-fej{font-size:.875rem;align-items:end}.np-letszam small{font-weight:400}.np-letszam>div>span::first-letter{text-transform:uppercase}.np-letszam select{min-height:2.75rem;font-weight:700}";
 app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS, ...FRONT_PATCHES_LETSZAM]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
