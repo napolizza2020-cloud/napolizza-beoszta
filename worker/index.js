@@ -3348,6 +3348,99 @@ var clockAdmin = new Hono().put("/place", async (c) => {
 		 ON CONFLICT (id) DO UPDATE SET lat = excluded.lat, lng = excluded.lng, radius = excluded.radius, updated_at = excluded.updated_at`).bind(position.lat, position.lng, radius, Date.now()).run();
 	return c.json(await readHome(db, c.get("user")));
 });
+// src/focis.ts – Focis pizzák: a sportklub pizzái, amik nincsenek a PlaccOnban. Az aznap dolgozók írják be a darabszámot a kezdőlapon.
+var FOCIS_SCHEMA = [
+	`CREATE TABLE IF NOT EXISTS focis_pizzas (
+	day TEXT PRIMARY KEY,
+	count INTEGER NOT NULL CHECK (count BETWEEN 0 AND 500),
+	user_id TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+)`,
+	`CREATE TABLE IF NOT EXISTS focis_rates (
+	from_month TEXT PRIMARY KEY,
+	rate INTEGER NOT NULL CHECK (rate BETWEEN 0 AND 100000)
+)`
+];
+var FOCIS_MAX = 500;
+var focisTablesReady = false;
+async function ensureFocisTables(db) {
+	if (focisTablesReady) return;
+	await db.batch(FOCIS_SCHEMA.map((sql) => db.prepare(sql)));
+	focisTablesReady = true;
+}
+function parseFocisCount(value) {
+	return Number.isInteger(value) && value >= 0 && value <= FOCIS_MAX ? value : fail(`Írd be, hány focis pizza volt (0 és ${FOCIS_MAX} között). Ha egy sem, írj 0-t.`);
+}
+/** Dolgozik-e aznap: a jóváhagyott beosztásban benne van, és nem jelentett beteget. */
+async function worksOn(db, day, userId) {
+	await ensureSickTable(db);
+	return Boolean(await db.prepare(`SELECT 1 FROM approved_assignments a WHERE a.day = ?1 AND a.user_id = ?2
+		 AND NOT EXISTS (SELECT 1 FROM sick_requests s WHERE s.day = a.day AND s.user_id = a.user_id AND s.status = 'open')`).bind(day, userId).first());
+}
+async function saveFocis(db, day, count, userId) {
+	await db.prepare(`INSERT INTO focis_pizzas (day, count, user_id, updated_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT (day) DO UPDATE SET count = excluded.count, user_id = excluded.user_id, updated_at = excluded.updated_at`).bind(day, count, userId, Date.now()).run();
+}
+/** A dolgozó csak a mai darabszámot látja, a pizzánkénti összeget soha. A nap hajnali 4-kor vált, mint a teendőknél. */
+async function readFocisToday(db, user) {
+	await ensureFocisTables(db);
+	const day = workDay();
+	if (user.role !== "employee" || !await worksOn(db, day, user.id)) return { works: false };
+	const row = await db.prepare("SELECT f.count, u.name FROM focis_pizzas f LEFT JOIN users u ON u.id = f.user_id WHERE f.day = ?").bind(day).first();
+	return { works: true, day, count: row?.count ?? null, by: row ? row.name ?? "ismeretlen" : null };
+}
+var focis = new Hono().get("/", async (c) => c.json(await readFocisToday(c.env.DB, c.get("user")))).post("/", async (c) => {
+	const db = c.env.DB;
+	const user = c.get("user");
+	const body = await readBody(c);
+	const count = parseFocisCount(body.count);
+	await ensureFocisTables(db);
+	const day = workDay();
+	if (body.day !== day) fail("Közben új nap kezdődött. Frissítsd az oldalt.", 409);
+	if (user.role !== "employee" || !await worksOn(db, day, user.id)) fail("Csak az írhatja be, aki ma dolgozik.", 403);
+	await saveFocis(db, day, count, user.id);
+	return c.json(await readFocisToday(db, user));
+});
+/** Egy hónap a tulajdonosnak. Hiányzó nap: volt beosztás, de nincs szám, az első valaha beírt nap óta. */
+async function readFocisMonth(db, month) {
+	await ensureFocisTables(db);
+	const [{ results: rows }, { results: worked }, first, rate] = await Promise.all([
+		db.prepare("SELECT f.day, f.count, u.name FROM focis_pizzas f LEFT JOIN users u ON u.id = f.user_id WHERE f.day BETWEEN ?1 || '-01' AND ?1 || '-31'").bind(month).all(),
+		db.prepare("SELECT DISTINCT day FROM approved_assignments WHERE day BETWEEN ?1 || '-01' AND ?1 || '-31'").bind(month).all(),
+		db.prepare("SELECT MIN(day) AS day FROM focis_pizzas").first(),
+		db.prepare("SELECT rate FROM focis_rates WHERE from_month <= ? ORDER BY from_month DESC LIMIT 1").bind(month).first()
+	]);
+	const now = workDay();
+	const byDay = new Map(rows.map((row) => [row.day, { day: row.day, count: row.count, by: row.name ?? "ismeretlen" }]));
+	for (const { day } of worked) if (!byDay.has(day) && first?.day && day >= first.day && day < now) byDay.set(day, { day, count: null, by: null });
+	const total = sum(rows.map((row) => row.count));
+	return {
+		month,
+		today: now,
+		days: [...byDay.values()].toSorted((a, b) => b.day.localeCompare(a.day)),
+		total,
+		rate: rate?.rate ?? null,
+		amount: rate ? total * rate.rate : null
+	};
+}
+/** Az útvonal csak az admin-ellenőrzés mögé köthető be. */
+var focisAdmin = new Hono().get("/:month", async (c) => c.json(await readFocisMonth(c.env.DB, parseMonth$1(c.req.param("month"))))).put("/:month/rate", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const { rate: value } = await readBody(c);
+	if (!Number.isInteger(value) || value < 0 || value > 1e5) fail("Az összeg 0 és 100 000 Ft közötti egész szám legyen.");
+	await ensureFocisTables(c.env.DB);
+	await c.env.DB.prepare("INSERT INTO focis_rates (from_month, rate) VALUES (?, ?) ON CONFLICT (from_month) DO UPDATE SET rate = excluded.rate").bind(month, value).run();
+	return c.json(await readFocisMonth(c.env.DB, month));
+}).put("/:month/days/:day", async (c) => {
+	const month = parseMonth$1(c.req.param("month"));
+	const day = c.req.param("day");
+	if (!daysIn(month).includes(day)) fail("Nincs ilyen nap.", 404);
+	if (day > workDay()) fail("Ez a nap még nem jött el.");
+	const count = parseFocisCount((await readBody(c)).count);
+	await ensureFocisTables(c.env.DB);
+	await saveFocis(c.env.DB, day, count, c.get("user").id);
+	return c.json(await readFocisMonth(c.env.DB, month));
+});
 // src/index.ts
 var LOCAL_HOSTS = /* @__PURE__ */ new Set([
 	"localhost",
@@ -3645,7 +3738,7 @@ api.use(async (c, next) => {
 	await next();
 });
 /** A csak pultos ezeket éri el: beosztás, mikor dolgoznál, csere, és ami ezekhez kell (betegség miatti helyettes, értesítések, bemutató). */
-var PULTOS_PATHS = /^\/api\/(schedule|availability|swaps|sick|home|push|bemutato)(\/|$)/;
+var PULTOS_PATHS = /^\/api\/(schedule|availability|swaps|sick|home|push|bemutato|focis)(\/|$)/;
 api.use(async (c, next) => {
 	if (onlyPultos(c.get("user")) && !PULTOS_PATHS.test(c.req.path)) fail("Ehhez nincs jogosultságod.", 403);
 	await next();
@@ -3682,6 +3775,7 @@ api.route("/swaps", swaps);
 api.route("/push", pushRoutes);
 api.route("/home", home);
 api.route("/sick", sick);
+api.route("/focis", focis);
 api.route("/clock", clock);
 api.route("/chat", chat);
 api.route("/avatars", avatars);
@@ -3699,6 +3793,7 @@ api.route("/admin/opening", opening);
 api.route("/admin/materials", materialAdmin);
 api.route("/admin/pizzas", pizzaAdmin);
 api.route("/admin/nyitas", nyitasAdmin);
+api.route("/admin/focis", focisAdmin);
 api.route("/admin/stock", stockAdmin);
 api.route("/admin/swaps", swapAdmin);
 api.route("/admin/clock", clockAdmin);
@@ -3786,7 +3881,7 @@ var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{c
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO + CSS_SUGO + CSS_JATEK + CSS_LETSZAM + CSS_PULTBER;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO + CSS_SUGO + CSS_JATEK + CSS_LETSZAM + CSS_PULTBER + CSS_FOCIS;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -3915,11 +4010,19 @@ var FRONT_PATCHES_PULTBER = [
 	]
 ];
 var CSS_PULTBER = ".np-pultber{display:grid;gap:.5rem;margin:.25rem 0 1rem;padding:.875rem;border:1px solid var(--vonal);border-radius:10px;background:#fff}.np-pultber h3{margin:0;font-size:1.0625rem}.np-pultber .facts,.np-pultber p{margin:0}.np-pultber small{display:block;font-weight:400;font-size:.875rem}.np-pult-ossz{white-space:nowrap}";
+/** Focis pizzák: kártya az aznap dolgozóknak, havi összesítő a tulajdonosnak. */
+var FRONT_PATCHES_FOCIS = [
+	["var Wn=document.querySelector(`#app`);", "function NpFocis(){let[t,st]=F(null),[v,sv]=F(``),[ed,sed]=F(!1),{busy:b,error:er,run:run}=q();I(()=>{let g=()=>{document.hidden||H(`/focis`).then(st,()=>void 0)};g();document.addEventListener(`visibilitychange`,g);return()=>document.removeEventListener(`visibilitychange`,g)},[]);if(!t?.works)return null;\nif(t.count!==null&&!ed)return W(`section`,{class:`np-focis np-focis-kesz`,children:[W(`p`,{children:[`Mai focis pizzák: `,W(`strong`,{children:`${t.count} db`}),W(`span`,{class:`hint`,children:` · ${t.by} írta be`})]}),W(`button`,{type:`button`,class:`button quiet`,onClick:()=>{sv(String(t.count));sed(!0)},children:`Javítom`})]});\nreturn W(`form`,{class:`np-focis`,onSubmit:x=>{x.preventDefault();void run(async()=>{if(!/^\\d{1,3}$/.test(v.trim()))throw Error(`Írj be egy számot. Ha nem volt focis pizza, írj 0-t.`);st(await H(`/focis`,{method:`POST`,body:{day:t.day,count:Number(v)}}));sed(!1)})},children:[W(`h2`,{children:`Hány focis pizza volt ma?`}),W(`p`,{class:`hint`,children:`Az egész napi darabszámot írd be. Napközben is beírhatod, zárásig javítható. Ha nem volt, írj 0-t.`}),W(`div`,{class:`np-focis-sor`,children:[W(`input`,{type:`text`,inputMode:`numeric`,maxLength:3,\"aria-label\":`Focis pizzák száma ma`,placeholder:`db`,value:v,onInput:x=>sv(x.currentTarget.value)}),W(`button`,{type:`submit`,class:`button primary`,disabled:b||!v.trim(),children:b?`Mentés…`:`Mentem`}),ed&&W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>sed(!1),children:`Mégse`})]}),W(K,{text:er})]})}\nfunction NpFocisNap({x:x,ment:ment,busy:b}){let[ed,sed]=F(!1),[v,sv]=F(``);return W(`li`,{children:W(`div`,{class:`kezdo-sor`,children:[W(`span`,{children:[`${X(x.day)}, ${Z(x.day)}: `,x.count===null?W(`span`,{class:`kezdo-beteg`,children:`nincs beírva`}):W(`strong`,{children:`${x.count} db`}),x.by&&W(`span`,{class:`hint`,children:` · ${x.by}`})]}),ed?W(`form`,{class:`np-focis-sor`,onSubmit:e=>{e.preventDefault();void ment(x.day,v).then(ok=>ok&&sed(!1))},children:[W(`input`,{type:`text`,inputMode:`numeric`,maxLength:3,\"aria-label\":`Darabszám`,value:v,onInput:e=>sv(e.currentTarget.value)}),W(`button`,{type:`submit`,class:`button primary`,disabled:b||!v.trim(),children:`Mentem`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>sed(!1),children:`Mégse`})]}):W(`button`,{type:`button`,class:`button quiet`,onClick:()=>{sv(x.count===null?``:String(x.count));sed(!0)},children:x.count===null?`Beírom`:`Javítom`})]})})}\nfunction NpFocisHavi(){let[m,sm]=F(R().slice(0,7)),[t,st]=F(null),[dij,sd]=F(null),{busy:b,error:er,run:run}=q();I(()=>{let el=!0;void run(async()=>{let d=await H(`/admin/focis/${m}`);el&&st(d)});return()=>{el=!1}},[m]);let lep=n=>{let[y,h]=m.split(`-`).map(Number);st(null);sd(null);sm(new Date(Date.UTC(y,h-1+n,1)).toISOString().slice(0,7))},nev=new Intl.DateTimeFormat(`hu-HU`,{year:`numeric`,month:`long`,timeZone:`UTC`}).format(new Date(`${m}-01T00:00:00Z`)),szam=(v,max)=>{let s=String(v).replace(/[\\s.]/g,``);if(!/^\\d{1,6}$/.test(s)||Number(s)>max)throw Error(`Írj be egy egész számot.`);return Number(s)},ment=(day,v)=>{let ok=!1;return run(async()=>{st(await H(`/admin/focis/${m}/days/${day}`,{method:`PUT`,body:{count:szam(v,500)}}));ok=!0}).then(()=>ok)},hiany=t?t.days.filter(x=>x.count===null).length:0;\nreturn W(`section`,{class:`np-focis-havi`,children:[W(`h2`,{children:`Focis pizzák`}),W(`div`,{class:`kezdo-sor`,children:[W(`button`,{type:`button`,class:`button quiet`,disabled:b,\"aria-label\":`Előző hónap`,onClick:()=>lep(-1),children:`‹`}),W(`strong`,{children:nev}),W(`button`,{type:`button`,class:`button quiet`,disabled:b||m>=R().slice(0,7),\"aria-label\":`Következő hónap`,onClick:()=>lep(1),children:`›`})]}),W(K,{text:er}),t&&W(y,{children:[W(`p`,{class:`np-focis-ossz`,children:[W(`strong`,{children:`${t.total} db`}),t.amount!==null&&[` · neked jár: `,W(`strong`,{children:G(t.amount)})]]}),hiany>0&&W(`p`,{class:`kezdo-beteg`,children:`${hiany} napnál hiányzik a szám.`}),\ndij===null?W(`p`,{class:`hint`,children:[t.rate===null?`Még nincs megadva, mennyi jár pizzánként. `:`Pizzánként ${G(t.rate)}. `,W(`button`,{type:`button`,class:`np-link`,onClick:()=>sd(t.rate===null?``:String(t.rate)),children:t.rate===null?`Megadom`:`Átírom`})]}):W(`form`,{class:`np-focis-dij`,onSubmit:e=>{e.preventDefault();void run(async()=>{st(await H(`/admin/focis/${m}/rate`,{method:`PUT`,body:{rate:szam(dij,1e5)}}));sd(null)})},children:[W(J,{label:`Pizzánként jár (Ft)`,hint:`Ettől a hónaptól érvényes: ${nev}. A korábbi hónapok nem változnak. Csak te látod.`,children:W(`input`,{type:`text`,inputMode:`numeric`,value:dij,onInput:e=>sd(e.currentTarget.value)})}),W(`div`,{class:`np-focis-sor`,children:[W(`button`,{type:`submit`,class:`button primary`,disabled:b||!dij.trim(),children:`Mentem`}),W(`button`,{type:`button`,class:`button quiet`,disabled:b,onClick:()=>sd(null),children:`Mégse`})]})]}),\nt.days.length===0?W(`p`,{class:`hint`,children:`Ebben a hónapban még nincs beírt focis pizza.`}):W(`details`,{class:`np-focis-napok`,children:[W(`summary`,{children:`Napok`}),W(`ul`,{class:`kezdo-lista`,children:t.days.map(x=>W(NpFocisNap,{x:x,ment:ment,busy:b},x.day))})]})]})]})}\nvar Wn=document.querySelector(`#app`);"],
+	[")})})]},s.id)),mai,gyors,adm&&W(NpHelyBeall,", ")})})]},s.id)),!adm&&W(NpFocis,{}),mai,gyors,adm&&W(NpFocisHavi,{}),adm&&W(NpHelyBeall,"],
+	["np&&h===`beosztas`&&W(NpBeugras,{}),", "np&&h===`beosztas`&&W(NpFocis,{}),np&&h===`beosztas`&&W(NpBeugras,{}),"],
+	["}];\nreturn T.filter(x=>x.w)}", "},\n{c:`Kezdőlap`,w:!a,t:`Mi az a focis pizza?`,l:[`A sportklub pizzái, amik nincsenek a pénztárgépben. Ha ma dolgozol, a kezdőlapon megjelenik egy kártya, oda írd be, hány volt.`,`Naponta egy szám kell, elég, ha egyikőtök beírja. Ha nem volt, írj 0-t. Aznap még javítható.`],o:`kezdolap`},\n{c:`Kezdőlap`,w:a,t:`Hol látom a focis pizzákat?`,l:[`A kezdőlapon a „Focis pizzák” résznél: havi összesen, és hogy mennyi jár neked utána.`,`A „Napok” lenyitásával látod, ki mennyit írt be, és melyik nap hiányzik. Itt javítani is tudsz.`,`A pizzánkénti összeget csak te látod.`],o:`kezdolap`}];\nreturn T.filter(x=>x.w)}"]
+];
+var CSS_FOCIS = ".np-focis{display:grid;gap:.625rem;padding:1rem;border:2px solid var(--paradicsom);border-radius:14px;background:#fff}.np-focis h2,.np-focis p{margin:0}.np-focis-sor{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.np-focis-sor input{width:6rem;min-height:3rem;font-size:1.25rem;text-align:center}.np-focis-sor .button{width:auto}.np-focis-kesz{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border:1px solid var(--vonal);padding:.625rem 1rem}.np-focis-kesz .button{width:auto;min-height:2.5rem}.np-focis-havi{display:grid;gap:.5rem}.np-focis-havi h2,.np-focis-havi p{margin:0}.np-focis-ossz{font-size:1.25rem}.np-focis-dij{display:grid;gap:.5rem}.np-link{background:none;border:0;padding:.5rem 0;font:inherit;color:inherit;text-decoration:underline;cursor:pointer}.np-focis-napok summary{cursor:pointer;padding:.5rem 0;font-weight:600}";
 app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS, ...FRONT_PATCHES_LETSZAM, ...FRONT_PATCHES_PULTBER]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS, ...FRONT_PATCHES_LETSZAM, ...FRONT_PATCHES_PULTBER, ...FRONT_PATCHES_FOCIS]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
