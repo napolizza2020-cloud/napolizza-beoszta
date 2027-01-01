@@ -2,8 +2,9 @@
 
 A Napolizza pizzéria beosztás-programja: https://napolizza.beosztas.workers.dev
 
-Ez a tároló a **2026. december 19-én élesben futó változat** (Cloudflare verzió `d8aafc30`) biztonsági másolata.
-A kódot közvetlenül a Cloudflare-en futó programból mentettük ki, és soronként ellenőriztük, hogy egyezik vele.
+A `main` ág a **2027. január 1-jén élesben futó változat** (Cloudflare verzió `79d2471e`, „Focis pizzák és külön pultos bér”) kódja.
+Összevetettük a Cloudflare-en futó programmal: csak néhány rész sorrendje tér el, a működés ugyanaz.
+Új munkát mindig a `main` ágról indíts, és élesítés után told vissza ide, hogy a kettő ne váljon szét.
 
 ## Mi van benne
 
@@ -12,6 +13,9 @@ A kódot közvetlenül a Cloudflare-en futó programból mentettük ki, és soro
 | `worker/index.js` | A szerver oldal (Cloudflare Worker, [Hono](https://hono.dev)): belépés, csapat, ráérés, beosztás, kereset, készlet, teendők, oktatóanyagok. |
 | `public/` | A képernyők (amit a böngésző/telefon letölt): `index.html`, ikonok, betűk, és a lefordított felület az `assets/` mappában. |
 | `schema.sql` | Az adatbázis (D1, `napolizza-db`) szerkezete. |
+| `migrations/` | Az adatbázis későbbi bővítései, sorszámozva. |
+| `tests/` | A bérszámítás, a beosztásjavaslat és a focis pizzák tesztjei (`npm test`). |
+| `tools/jatek/` | A Játék oldal forrása és a beépítő szkript. |
 | `wrangler.jsonc` | Cloudflare-beállítások: adatbázis, fájltároló (R2, `napolizza-anyagok`), képernyők. |
 
 ## Fontos: a felület javításai a szerverben vannak
@@ -27,6 +31,7 @@ a szerver teszi bele a felületbe, amikor a böngésző letölti: lásd `worker/
 
 ```sh
 npm install
+npm test         # a tesztek futtatása
 npm run check    # lefordítja és ellenőrzi, de nem tölt fel semmit
 npm run dev      # helyi próba
 npm run deploy   # ÉLESÍTÉS – csak ha biztos vagy benne
