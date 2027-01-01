@@ -1734,10 +1734,11 @@ function monthPay(rates, days, changes, today, openingHours = [DEFAULT_HOURS], c
 	const lines = [.../* @__PURE__ */ new Set([...days.keys(), ...changes.keys()])].toSorted().flatMap((day) => {
 		const work = days.get(day);
 		const line = payLine(day, work?.kind ?? null, rates, changes.get(day), work?.afternoon === true, hoursOn(openingHours, day), clocks.get(day) ?? null);
-		return line.kind !== null || line.adjustment !== 0 ? [line] : [];
+		return line.kind !== null || line.adjustment !== 0 ? [work?.pult ? { ...line, pult: true } : line] : [];
 	});
 	const count = (kind) => lines.filter((line) => line.kind === kind && !line.absent && !line.afternoon).length;
 	const afternoonLines = lines.filter((line) => line.afternoon && !line.absent);
+	const pultLines = lines.filter((line) => line.pult);
 	return {
 		rates,
 		lines,
@@ -1754,7 +1755,11 @@ function monthPay(rates, days, changes, today, openingHours = [DEFAULT_HOURS], c
 		hours: rates.payType === "hourly" ? sum(lines.map((line) => line.paidHours ?? 0)) : null,
 		adjustments: sum(lines.map((line) => line.adjustment)),
 		total: sum(lines.map((line) => line.amount)),
-		earned: sum(lines.map((line) => line.day <= today ? line.amount : 0))
+		earned: sum(lines.map((line) => line.day <= today ? line.amount : 0)),
+		// A pultos napok bére külön kasszából megy; a napra írt pótlék, levonás és túlóra is ide tartozik.
+		pultDays: pultLines.filter((line) => !line.absent).length,
+		pultPay: sum(pultLines.map((line) => line.amount)),
+		pultEarned: sum(pultLines.map((line) => line.day <= today ? line.amount : 0))
 	};
 }
 /** Táblázatkezelőben a =, +, - vagy @ kezdetű szöveg képletként futna le. */
@@ -1841,7 +1846,8 @@ async function readPay(db, month, users, only) {
 			const used = saved ? toRates(saved) : current;
 			const days = new Map(work.filter((row) => row.user_id === user.id).map((row) => [row.day, {
 				kind: row.kind,
-				afternoon: row.job === "délutános"
+				afternoon: row.job === "délutános",
+				pult: row.job === "pultos"
 			}]));
 			const own = new Map(changes.filter((row) => row.user_id === user.id).map((row) => [row.day, {
 				absent: row.absent === 1,
@@ -1915,6 +1921,8 @@ var teamPay = new Hono().put("/hours", async (c) => {
 			"Korai távozás (perc, nincs levonva)",
 			"Pótlék és levonás (Ft)",
 			"Összesen bruttó (Ft)",
+			"Ebből pultban (Ft)",
+			"Ebből pizzaiolóként (Ft)",
 			"Kifizetve (Ft)",
 			"Még jár (Ft)",
 			"Megjegyzések"
@@ -1934,6 +1942,8 @@ var teamPay = new Hono().put("/hours", async (c) => {
 			pay.earlyMinutes,
 			pay.adjustments,
 			pay.total,
+			pay.pultPay,
+			pay.total - pay.pultPay,
 			paid,
 			pay.total - paid,
 			pay.lines.filter((line) => line.note).map((line) => `${line.day}: ${line.note}`).join(" | ")
@@ -3776,7 +3786,7 @@ var CSS_EXTRA = ".day.mark-afternoon,.cell.mark-afternoon,.mark.mark-afternoon{c
 app.get(CSS_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(CSS_FILE, c.req.url)));
 	if (!res.ok) return res;
-	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO + CSS_SUGO + CSS_JATEK + CSS_LETSZAM;
+	const body = await res.text() + "\n" + CSS_EXTRA + CSS_PIZZA + CSS_NYITAS + CSS_KEZDO + CSS_MUSZAK + CSS_SZINT + CSS_SZEP + CSS_KIFIZ + CSS_CHAT + CSS_TEENDO + CSS_MEGHIVO + CSS_SUGO + CSS_JATEK + CSS_LETSZAM + CSS_PULTBER;
 	const headers = new Headers(res.headers);
 	headers.delete("ETag");
 	headers.delete("Content-Length");
@@ -3887,11 +3897,29 @@ var FRONT_PATCHES_LETSZAM = [
 	]
 ];
 var CSS_LETSZAM = ".np-letszam{display:grid;gap:.5rem;max-width:26rem}.np-letszam>div{display:grid;grid-template-columns:1fr 5.5rem 5.5rem;gap:.5rem;align-items:center}.np-letszam>div>span{font-weight:600}.np-letszam>.np-letszam-fej{font-size:.875rem;align-items:end}.np-letszam small{font-weight:400}.np-letszam>div>span::first-letter{text-transform:uppercase}.np-letszam select{min-height:2.75rem;font-weight:700}";
+/** Kereset (csak a tulajdonosnál): a pultban szerzett bér külön, mert külön kasszából megy. */
+var FRONT_PATCHES_PULTBER = [
+	[
+		"function qt({pay:e}){",
+		"function NpVanPult(p){return(p.pultDays??0)>0||(p.pultPay??0)!==0}\nfunction NpPultBer({pay:p}){if(!NpVanPult(p))return null;let most=p.earned!==p.total,sor=(t,v,e)=>W(`div`,{children:[W(`dt`,{children:t}),W(`dd`,{children:[G(v),most&&W(`small`,{children:`eddig ledolgozva ${G(e)}`})]})]});return W(`section`,{class:`np-pultber`,children:[W(`h3`,{children:`Melyik kasszából jár?`}),W(`dl`,{class:`facts`,children:[sor(`Pultban, ${p.pultDays}\u00a0nap`,p.pultPay,p.pultEarned),sor(`Pizzaiolóként, ${p.longDays+p.shortDays+p.afternoonDays-p.pultDays}\u00a0nap`,p.total-p.pultPay,p.earned-p.pultEarned)]}),p.lines.some(x=>x.kind===null)&&W(`p`,{class:`hint`,children:`A beosztás nélküli napra írt pótlék vagy levonás a pizzaiolós részben van.`})]})}\nfunction qt({pay:e}){"
+	],
+	["function Kt({line:e}){", "function Kt({line:e,hol:hol}){"],
+	["W(`span`,{children:Gt(e)})", "W(`span`,{children:[Gt(e),hol&&e.pult&&` · pultban`]})"],
+	["children:W(Kt,{line:e})}),o===e.day&&", "children:W(Kt,{line:e,hol:!0})}),o===e.day&&"],
+	["children:[W(qt,{pay:i}),W(NpKifizetes,", "children:[W(qt,{pay:i}),W(NpPultBer,{pay:i}),W(NpKifizetes,"],
+	["t.archived&&`, archivált`]}),t.paid>0", "t.archived&&`, archivált`]}),NpVanPult(t.pay)&&W(`span`,{class:`pay-note`,children:[`pultban `,W(`strong`,{class:`np-pult-ossz`,children:G(t.pay.pultPay)}),`, pizzaiolóként ${G(t.pay.total-t.pay.pultPay)}`]}),t.paid>0"],
+	["W(`strong`,{children:G(s)})]}),t.people.some(x=>x.paid>0)", "W(`strong`,{children:G(s)})]}),t.people.some(x=>NpVanPult(x.pay))&&W(`p`,{class:`pay-sum`,children:[`Ebből pultban `,W(`strong`,{children:G(t.people.reduce((a,x)=>a+x.pay.pultPay,0))})]}),t.people.some(x=>x.paid>0)"],
+	[
+		"}];\nreturn T.filter(x=>x.w)}",
+		"},\n{c:`Kereset`,w:a,t:`Mennyit keresett valaki a pultban?`,l:[`A Kereset oldalon a név alatt külön látod, mennyi jár a pultban és mennyi pizzaiolóként töltött napokért.`,`Koppints a névre: a „Melyik kasszából jár?” résznél a napok száma is ott van, a napok listájában pedig látszik, melyik nap volt pultban.`,`A bér és a végösszeg ettől nem változik. A napra írt pótlék, levonás és a túlóra ahhoz számít, amit aznap dolgozott.`],o:`kereset`}];\nreturn T.filter(x=>x.w)}"
+	]
+];
+var CSS_PULTBER = ".np-pultber{display:grid;gap:.5rem;margin:.25rem 0 1rem;padding:.875rem;border:1px solid var(--vonal);border-radius:10px;background:#fff}.np-pultber h3{margin:0;font-size:1.0625rem}.np-pultber .facts,.np-pultber p{margin:0}.np-pultber small{display:block;font-weight:400;font-size:.875rem}.np-pult-ossz{white-space:nowrap}";
 app.get(FRONT_FILE, async (c) => {
 	const res = await c.env.ASSETS.fetch(new Request(new URL(FRONT_FILE, c.req.url)));
 	if (!res.ok) return res;
 	let body = await res.text();
-	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS, ...FRONT_PATCHES_LETSZAM]) body = body.replace(from, () => to);
+	for (const [from, to] of [...FRONT_PATCHES, ...FRONT_PATCHES_2, ...FRONT_PATCHES_3, ...FRONT_PATCHES_IDO, ...FRONT_PATCHES_4, ...FRONT_PATCHES_PUSH, ...FRONT_PATCHES_PIZZA, ...FRONT_PATCHES_NYITAS, ...FRONT_PATCHES_KEZDO, ...FRONT_PATCHES_MUSZAK, ...FRONT_PATCHES_SZINT, ...FRONT_PATCHES_SZEP, ...FRONT_PATCHES_KIFIZ, ...FRONT_PATCHES_CHAT, ...FRONT_PATCHES_TEENDO, ...FRONT_PATCHES_MEGHIVO, ...FRONT_PATCHES_SUGO, ...FRONT_PATCHES_JATEK, ...FRONT_PATCHES_PULTOS, ...FRONT_PATCHES_LETSZAM, ...FRONT_PATCHES_PULTBER]) body = body.replace(from, () => to);
 	const afternoon = timeLabel(hoursOn(await readOpeningHours(c.env.DB).catch(() => [DEFAULT_HOURS]), today()).delutanos);
 	body = body.replaceAll("csak délután (17–21)", () => `csak délután (${afternoon})`);
 	const headers = new Headers(res.headers);
